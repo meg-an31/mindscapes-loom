@@ -1,3 +1,4 @@
+import { themed } from '../theme';
 import { useEffect, useMemo, useRef } from 'react';
 import {
   ReactFlow,
@@ -16,6 +17,7 @@ import {
 import { NODE_H, NODE_W, ROOT_H, ROOT_W, resolvedColor, sideWidth, threadColorMap, useLoom, useUi, visibleTabs, type LoomState } from '../store';
 import { LoomNodeView, RootNodeView, type LoomData } from './nodes';
 import { EdgeLetters } from './EdgeLetters';
+import { drawnAt, useGlide } from './glide';
 import { ChromeLeft, ChromeRight } from '../Chrome';
 import { useIsMobile } from '../useIsMobile';
 
@@ -44,7 +46,7 @@ function buildNodes(s: LoomState) {
     nodes.push({
       id,
       type: isRoot ? 'root' : 'loom',
-      position: { x: n.x, y: n.y },
+      position: { x: drawnAt(n).x, y: drawnAt(n).y },
       width: isRoot ? ROOT_W : NODE_W,
       height: isRoot ? ROOT_H : NODE_H,
       data: {
@@ -136,7 +138,7 @@ function useFollowActiveNode(wrap: React.RefObject<HTMLDivElement>) {
 
 function minimapColor(n: Node) {
   const d = n.data as LoomData;
-  return n.type === 'root' ? '#ECEAEF' : d.color === undefined ? '#365436' : resolvedColor(d.color);
+  return n.type === 'root' ? '#ECEAEF' : d.color === undefined ? themed('#365436', '#4b4b4b') : resolvedColor(d.color);
 }
 
 const HandIcon = () => (
@@ -290,11 +292,12 @@ function Marquee() {
 
 export function Canvas() {
   const structure = useLoom((s) => s.structure);
+  const gliding = useGlide((s) => s.pos); // changes every frame while nodes slide into place
   const tidy = useLoom((s) => s.tidy);
   // level of detail: below this zoom nodes drop their text and outlines
   const lowDetail = useFlowStore((s) => s.transform[2] < 0.18);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const nodes = useMemo(() => buildNodes(useLoom.getState()), [structure]);
+  const nodes = useMemo(() => buildNodes(useLoom.getState()), [structure, gliding]);
   const wrap = useRef<HTMLDivElement>(null);
   useFastPinch(wrap);
   useFollowActiveNode(wrap);
@@ -369,8 +372,8 @@ export function Canvas() {
           zoomable
           nodeColor={minimapColor}
           nodeBorderRadius={14}
-          maskColor="rgba(12, 24, 17, 0.6)"
-          bgColor="#14221a"
+          maskColor={themed('rgba(12, 24, 17, 0.6)', 'rgba(19, 19, 19, 0.6)')}
+          bgColor={themed('#14221a', '#1e1e1e')}
         />
       </ReactFlow>
       <Marquee />

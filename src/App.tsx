@@ -2,7 +2,7 @@ import { useEffect, type CSSProperties } from 'react';
 import { useIsMobile } from './useIsMobile';
 import { ReactFlowProvider } from '@xyflow/react';
 import { Canvas } from './canvas/Canvas';
-import { NodeMenu, NodeTooltip, Toast } from './canvas/Overlays';
+import { NodeMenu, NodeSettingsMenu, NodeTooltip, Toast } from './canvas/Overlays';
 import { MobileChat, Sidebar } from './chat/Sidebar';
 import { sideWidth, useLoom } from './store';
 
@@ -62,6 +62,7 @@ export function App() {
         </main>
         <NodeTooltip />
         <NodeMenu />
+        <NodeSettingsMenu />
         <Toast />
       </div>
     </ReactFlowProvider>

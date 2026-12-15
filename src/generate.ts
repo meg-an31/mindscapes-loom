@@ -1,35 +1,25 @@
-// Model shim. Swap `streamCompletion` for a real backend later; everything else
-// only depends on its signature: given the context, yield text chunks.
+import { generate, type GenerateOpts } from './api';
+import type { Piece } from './store';
 
-const LOREM =
-  'Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.';
-
-export function shimCompletion(): string {
-  return [LOREM, LOREM, LOREM].join(' ');
-}
+/* The model: the Loom API's engine (see api.ts). The engines are base models: they carry plain
+   text on, so the conversation goes to them as the one text it is, nothing added. */
 
 export interface StreamHandle {
   cancel(): void;
 }
 
-/** Streams the shim completion a few words at a time. */
-export function streamCompletion(
-  _context: string,
-  onChunk: (chunk: string) => void,
-  onDone: () => void,
-  opts: { leadingSpace?: boolean } = {},
-): StreamHandle {
-  const text = (opts.leadingSpace ? ' ' : '') + shimCompletion();
-  const pieces = text.match(/\s*\S+/g) ?? [];
-  let i = 0;
-  const timer = window.setInterval(() => {
-    const chunk = pieces.slice(i, i + 2).join('');
-    i += 2;
-    if (chunk) onChunk(chunk);
-    if (i >= pieces.length) {
-      window.clearInterval(timer);
-      onDone();
-    }
-  }, 35);
-  return { cancel: () => window.clearInterval(timer) };
+/** The text the engine carries on: the pieces, one after the other. */
+export function contextOf(pieces: Pick<Piece, 'text'>[]): string {
+  return pieces.map((p) => p.text).join('');
+}
+
+/** Streams the engine's continuation of the text. */
+export function streamCompletion(pieces: Piece[], onChunk: (chunk: string) => void, onDone: (failed: boolean) => void, opts: GenerateOpts = {}): StreamHandle {
+  const text = contextOf(pieces);
+  // Base models (BPE) degrade sharply on a trailing space (left behind when forking at a word): normal
+  // English words are leading-space tokens, so a trailing space forces spaceless digits / quiz templates.
+  // The trailing spaces are left off on the wire; the engine is told whether its words need a space before them.
+  const sent = /\S[ \t]+$/.test(text) ? text.replace(/[ \t]+$/, '') : text;
+  const leadingSpace = text ? !/\s$/.test(text) : undefined;
+  return generate(sent, onChunk, onDone, { ...opts, leadingSpace });
 }

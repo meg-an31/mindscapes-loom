@@ -1,148 +1,164 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { MAX_WINDOWS, colorOf, divergingToken, pathTo, piecesFor, useLoom, useUi, type Piece, type Role, type Tab, type Win } from '../store';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
+import { MAX_WINDOWS, colorOf, divergingToken, pathTo, piecesFor, useLoom, useUi, type Piece, type Tab, type Win } from '../store';
 import { useIsMobile } from '../useIsMobile';
 import { tokenize } from '../text';
 import { SidebarToggle } from '../Chrome';
 import { TOOLTIP_DELAY_MS, TOOLTIP_GAP, useNearCursor } from '../floating';
 import { Flyout } from '../Flyout';
+import { forkMarks, markKey, type Branch } from './forkMarks';
+import { useChatPrefs } from './prefs';
+import {
+  DOSE_MODES,
+  LAYER_BANDS,
+  REPEATS,
+  STOPS,
+  TEMPERATURES,
+  TOKEN_COUNTS,
+  activeTraitItems,
+  availableLayerBands,
+  defaultDialStrength,
+  dialSteps,
+  doseModeLabel,
+  layerBandLabel,
+  removeDial,
+  replaceDial,
+  setDialStrength,
+  setTraitWeight,
+  stepTraitWeight,
+  stopWords,
+  tokensWords,
+  useGen,
+} from '../settings';
+import { captureContrastiveTrait, captureJppTrait, captureTrait, deleteTrait, useApi, type ApiError, type CaptureStyle, type JppPullback, type LayerBand, type SavedTrait } from '../api';
+import { getCachedGhostTable, ghostLensForModel, loadGhostTable, queryGhostWords, type GhostTable } from '../ghostWords';
+import robotLines from '../assets/robot-lines.png';
 
 const MIN_W = 240;
+/** the chat options menu's width (.chat-menu) */
+const CHAT_MENU_W = 276;
 const MAX_W = 720;
 
-interface Bubble {
-  role: Role;
-  pieces: Piece[];
-}
-
-/** branch counts by `${nodeId}:${msg}:${offset}` for every node on the path */
+/** how many other branches split at a point of the chat, by `markKey` (see forkMarks) */
 type ForkCounts = Map<string, number>;
 
 /**
- * The conversation as bubbles. One bubble is one message. A piece joins the previous bubble when it
- * carries on the same message: the previous piece was cut off part-way (a fork), or this piece is
- * the first message of a child node in the same voice (a node split mid-message, or a branch that
- * continues the text). Two whole messages of one node are never merged.
+ * The conversation as one text: the pieces on the path, one after another, whatever nodes they sit
+ * in. A piece with no words is not drawn, unless the model is about to write there.
  */
 function useConversation(headId: string) {
   const nodes = useLoom((s) => s.nodes);
   const children = useLoom((s) => s.children);
   return useMemo(() => {
-    const bubbles: Bubble[] = [];
-    for (const p of piecesFor(nodes, headId)) {
-      const last = bubbles[bubbles.length - 1];
-      const prev = last?.pieces[last.pieces.length - 1];
-      const continues = !!prev && (!prev.whole || (p.nodeId !== prev.nodeId && p.msg === 0));
-      if (last && last.role === p.role && continues) last.pieces.push(p);
-      else bubbles.push({ role: p.role, pieces: [p] });
-    }
-    const forks: ForkCounts = new Map();
-    const forkKids = new Map<string, string[]>();
-    for (const n of pathTo(nodes, headId)) {
-      for (const c of children[n.id] ?? []) {
-        const f = nodes[c]?.forkAt;
-        if (!f) continue;
-        const key = `${n.id}:${f.msg}:${f.offset}`;
-        forks.set(key, (forks.get(key) ?? 0) + 1);
-        forkKids.set(key, [...(forkKids.get(key) ?? []), c]);
-      }
-    }
-    // a node on the path whose parent forks at the same point has alternatives at its first token
-    for (const n of pathTo(nodes, headId)) {
-      if (!n.parentId || n.isRoot) continue;
-      const sibs = (children[n.parentId] ?? []).filter((c) => {
-        const a = nodes[c]?.forkAt;
-        const b = n.forkAt;
-        return c !== n.id && (a === b || (!!a && !!b && a.msg === b.msg && a.offset === b.offset));
-      });
-      if (!sibs.length) continue;
-      const key = `${n.id}:0:0`;
-      forks.set(key, (forks.get(key) ?? 0) + sibs.length);
-      forkKids.set(key, [...(forkKids.get(key) ?? []), ...sibs]);
-    }
-    const onPath = new Set(pathTo(nodes, headId).map((n) => n.id));
-    // the last message carries on into branches in the same voice: it hasn't ended
-    const head = nodes[headId];
-    const lastMsg = head?.messages[head.messages.length - 1];
-    const endContinues =
-      !!head &&
-      !!lastMsg &&
-      (children[head.id] ?? []).some((c) => {
-        const f = nodes[c]?.forkAt;
-        return !!f && f.msg === head.messages.length - 1 && f.offset >= lastMsg.text.length && nodes[c].messages[0]?.role === lastMsg.role;
-      });
-    return { bubbles, forks, forkKids, onPath, endContinues };
+    const pieces = piecesFor(nodes, headId).filter((p) => p.text || p.generating);
+    const { counts: forks, kids: forkKids } = forkMarks(pathTo(nodes, headId), nodes, children, pieces);
+    return { pieces, forks, forkKids };
   }, [nodes, children, headId]);
 }
 
-/* The ‹u› / ‹as› tags are real points in the text: the start of a message (top) and its end (bottom). */
-function ForkTag({ bubble, edge, forks }: { bubble: Bubble; edge: 'top' | 'bottom'; forks: ForkCounts }) {
-  const tag = bubble.role === 'model' ? 'as' : 'u';
-  const piece = edge === 'top' ? bubble.pieces[0] : bubble.pieces[bubble.pieces.length - 1];
-  const offset = edge === 'top' ? 0 : piece.text.length;
-  const tip = 'click for forks at this token';
-  const branches = forks.get(`${piece.nodeId}:${piece.msg}:${offset}`) ?? 0;
+/** A place in the tree that the chat can fork at. */
+interface TreePoint {
+  nodeId: string;
+  msg: number;
+  offset: number;
+}
+
+/**
+ * The space above the text and below it is a point of the text too: a thin line shows there under
+ * the mouse, and a click opens the fork menu. The line stays, with a count, where other branches
+ * already part. `quiet`: those branches are listed right there (the tree under the end of the
+ * text), so the line is not lit for them a second time.
+ */
+function Gap({ at, top, branches, quiet }: { at: TreePoint; top?: boolean; branches: number; quiet?: boolean }) {
+  const lit = branches > 0 && !quiet;
   return (
     <button
       type="button"
-      className={`tag ${edge}${branches ? ' loomed' : ''}`}
-      data-n={piece.nodeId}
-      data-m={piece.msg}
-      data-o={offset}
-      data-tip={tip}
+      className={`gap${lit ? ' loomed' : ''}`}
+      data-n={at.nodeId}
+      data-m={at.msg}
+      data-o={at.offset}
+      data-top={top || undefined}
       data-b={branches || undefined}
-      aria-label={tip}
+      data-tip="click to fork here"
+      aria-label={`fork here${branches ? ` (${branches} branch${branches > 1 ? 'es' : ''} already split here)` : ''}`}
     >
-      ‹{tag}›
+      {lit && <span className="gap-n">{branches}</span>}
     </button>
   );
 }
 
-/** The message has really ended: its last piece is the whole message, has text (an empty one is an
- *  open token, still to be written) and nothing is still being written. */
-const bubbleEnded = (b: Bubble) => {
-  const last = b.pieces[b.pieces.length - 1];
-  return last.whole && !last.generating && last.text.length > 0;
-};
-
-const BubbleView = memo(function BubbleView({ bubble, forks, continues }: { bubble: Bubble; forks: ForkCounts; continues?: boolean }) {
-  const generating = bubble.pieces.some((p) => p.generating);
+/**
+ * The robot with a speech bubble, at the end of the text: the model carries the text on from there.
+ * It always takes its room and only shows under the mouse, so nothing moves when it appears.
+ */
+function RobotButton({ tabId, off }: { tabId: string; off: boolean }) {
+  const tip = 'click to let the model carry the text on';
   return (
-    <div className={`bubble ${bubble.role}${bubble.pieces.every((p) => !p.text) && !generating ? ' open-token' : ''}`}>
-      <ForkTag bubble={bubble} edge="top" forks={forks} />
-      <p>
-        {bubble.pieces.map((p) => {
-          const base = `${p.nodeId}:${p.msg}:`;
-          return tokenize(p.text).map((tok) => {
-            if (tok.space) return tok.text;
-            const n = forks.get(base + tok.offset) ?? 0;
-            return (
-              <span
-                key={`${base}${tok.offset}`}
-                className={`tok${n ? ' loomed' : ''}`}
-                data-n={p.nodeId}
-                data-m={p.msg}
-                data-o={tok.offset}
-                data-b={n || undefined}
-              >
-                {tok.text}
-              </span>
-            );
-          });
-        })}
-        {generating && <span className="caret" aria-hidden="true" />}
-      </p>
-      {bubbleEnded(bubble) && !continues && <ForkTag bubble={bubble} edge="bottom" forks={forks} />}
-    </div>
+    <button
+      type="button"
+      className="robot-btn"
+      data-tip={tip}
+      aria-label={tip}
+      disabled={off}
+      onClick={(e) => {
+        e.stopPropagation();
+        useLoom.getState().promptModel(tabId);
+      }}
+    >
+      <span className="robot-ico" style={{ maskImage: `url(${robotLines})`, WebkitMaskImage: `url(${robotLines})` }} />
+      {/* drawn as thin as the robot's own lines */}
+      <svg className="robot-says" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+        <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" fill="none" stroke="currentColor" strokeWidth="0.9" strokeLinejoin="round" />
+      </svg>
+    </button>
+  );
+}
+
+/** The text itself, straight on the page: your words in your font, the model's in its own. */
+const TextView = memo(function TextView({ pieces, forks, waiting, tail }: { pieces: Piece[]; forks: ForkCounts; waiting?: string; tail?: ReactNode }) {
+  const generating = pieces.some((p) => p.generating);
+  return (
+    <p className="doc">
+      {pieces.map((p) => {
+        const base = `${p.nodeId}:${p.msg}:`;
+        return tokenize(p.text).map((tok) => {
+          if (tok.space) return tok.text;
+          // a word is underlined where another branch parts there
+          const n = forks.get(base + tok.offset) ?? 0;
+          return (
+            <span
+              key={`${base}${tok.offset}`}
+              className={`tok ${p.by === 'you' ? 'by-you' : 'by-model'}${n ? ' loomed' : ''}`}
+              data-n={p.nodeId}
+              data-m={p.msg}
+              data-o={tok.offset}
+              data-b={n || undefined}
+            >
+              {tok.text}
+            </span>
+          );
+        });
+      })}
+      {generating && (waiting ? <span className="waiting">{waiting}</span> : <span className="caret" aria-hidden="true" />)}
+      {tail}
+    </p>
   );
 });
 
 const NO_KIDS = '';
-const TREE_TOKENS_MIN = 4;
-const TREE_TOKENS_MAX = 8;
+const FORK_PREVIEW_CHARS = 55;
+
+function forkSnippet(raw: string, max = FORK_PREVIEW_CHARS): string {
+  const clean = raw.replace(/\s+/g, ' ').trim();
+  if (clean.length <= max) return clean;
+  const cut = clean.slice(0, max);
+  const sp = cut.lastIndexOf(' ');
+  return `${(sp > max * 0.6 ? cut.slice(0, sp) : cut).trimEnd()}…`;
+}
 
 /**
  * The branches that carry on from the end of the conversation, Reddit-thread style: a line drops
- * from the last message and runs along a horizontally scrolling row of boxes, one per branch.
+ * from the end of the text and runs along a horizontally scrolling row of boxes, one per branch.
  * Each box lists that branch's next tokens top to bottom, up to a few past the first token where
  * the branches stop agreeing (not highlighted: in the chat, the highlight means "branches split
  * here", which these words aren't). Click a box to go to that branch.
@@ -173,21 +189,55 @@ function useLinkHover(id: string) {
   };
 }
 
+function ForkItemMenu({ x, y, onDelete, onClose }: { x: number; y: number; onDelete: () => void; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    const onDown = (e: PointerEvent) => {
+      if (ref.current && !ref.current.contains(e.target as globalThis.Node)) onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [onClose]);
+  const { style } = useNearCursor(ref, x, y);
+  return (
+    <div className="node-menu" style={style} ref={ref} role="menu">
+      <button
+        type="button"
+        className="danger"
+        role="menuitem"
+        onClick={() => {
+          onDelete();
+          onClose();
+        }}
+      >
+        delete this fork
+      </button>
+    </div>
+  );
+}
+
 function ForkTree({ kids, onPick }: { kids: string[]; onPick: (id: string) => void }) {
   const nodes = useLoom((s) => s.nodes);
+  const [ctx, setCtx] = useState<{ id: string; x: number; y: number } | null>(null);
   const lists = kids.map((id) => {
     const n = nodes[id];
-    const words = tokenize((n?.messages.map((m) => m.text).join(' ') ?? '').trim())
-      .filter((t) => !t.space)
-      .map((t) => t.text);
-    return { id, role: n?.messages[0]?.role ?? null, words, generating: !!n?.messages.some((m) => m.generating) };
+    const text = (n?.messages.map((m) => m.text).join(' ') ?? '').trim();
+    return {
+      id,
+      by: n?.messages.find((m) => m.text)?.by,
+      snippet: forkSnippet(text),
+      generating: !!n?.messages.some((m) => m.generating),
+    };
   });
-  // first index where the branches differ
-  let div = 0;
-  const longest = Math.max(...lists.map((l) => l.words.length), 0);
-  while (div < longest && lists.every((l) => l.words[div] !== undefined && l.words[div] === lists[0].words[div])) div++;
-  const show = Math.min(TREE_TOKENS_MAX, Math.max(TREE_TOKENS_MIN, div + 4));
   const kidsKey = kids.join(',');
+  useEffect(() => {
+    setCtx(null);
+  }, [kidsKey]);
   useEffect(
     () => () => {
       const h = useUi.getState().linkHover;
@@ -196,43 +246,65 @@ function ForkTree({ kids, onPick }: { kids: string[]; onPick: (id: string) => vo
     [kidsKey],
   );
   return (
-    <div className="fork-tree" role="list" aria-label={`${kids.length} branch${kids.length > 1 ? 'es' : ''} continue from here`}>
-      {lists.map((l) => (
-        <div key={l.id} className="fork-item" role="listitem">
-          <button
-            type="button"
-            className={`fork-box ${l.role ?? 'empty'}`}
-            onClick={() => {
-              useUi.getState().set({ linkHover: null });
-              onPick(l.id);
-            }}
-            onMouseEnter={() => useUi.getState().set({ linkHover: l.id })}
-            onMouseLeave={() => useUi.getState().linkHover === l.id && useUi.getState().set({ linkHover: null })}
-            title="go to this branch"
-          >
-            {l.words.length === 0 ? (
-              <span className="fork-word muted">{l.generating ? 'weaving…' : 'empty'}</span>
-            ) : (
-              l.words.slice(0, show).map((w, k) => (
-                <span key={k} className="fork-word">
-                  {w}
-                </span>
-              ))
-            )}
-            {l.words.length > show && <span className="fork-word muted">…</span>}
-          </button>
-        </div>
-      ))}
+    <div className="fork-tree">
+      <div className="fork-head" aria-label={`${kids.length} fork${kids.length > 1 ? 's' : ''} from here`}>
+        <span className="fork-count">{kids.length}</span>
+        <svg className="fork-logo" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+          <circle cx="4.5" cy="3.5" r="1.6" fill="none" stroke="currentColor" strokeWidth="1.3" />
+          <circle cx="11.5" cy="3.5" r="1.6" fill="none" stroke="currentColor" strokeWidth="1.3" />
+          <circle cx="8" cy="12.5" r="1.6" fill="none" stroke="currentColor" strokeWidth="1.3" />
+          <path d="M4.5 5.1v1.4c0 1.6 3.5 1.7 3.5 3.4v1M11.5 5.1v1.4c0 1.6-3.5 1.7-3.5 3.4" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+        </svg>
+      </div>
+      <div className="fork-list" role="list" aria-label={`${kids.length} branch${kids.length > 1 ? 'es' : ''} continue from here`}>
+        {lists.map((l) => (
+          <div key={l.id} className="fork-item" role="listitem">
+            <button
+              type="button"
+              className={`fork-box ${l.by ? `by-${l.by}` : 'empty'}`}
+              onClick={() => {
+                useUi.getState().set({ linkHover: null });
+                onPick(l.id);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setCtx({ id: l.id, x: e.clientX, y: e.clientY });
+              }}
+              onMouseEnter={() => useUi.getState().set({ linkHover: l.id })}
+              onMouseLeave={() => useUi.getState().linkHover === l.id && useUi.getState().set({ linkHover: null })}
+              title="click to open · right-click to delete"
+            >
+              {l.snippet ? (
+                <span className="fork-snippet">{l.snippet}</span>
+              ) : (
+                <span className="fork-snippet muted">{l.generating ? 'weaving…' : 'empty'}</span>
+              )}
+            </button>
+          </div>
+        ))}
+      </div>
+      {ctx && (
+        <ForkItemMenu
+          x={ctx.x}
+          y={ctx.y}
+          onClose={() => setCtx(null)}
+          onDelete={() => {
+            if (useUi.getState().linkHover === ctx.id) useUi.getState().set({ linkHover: null });
+            useLoom.getState().deleteSubtree(ctx.id);
+          }}
+        />
+      )}
     </div>
   );
 }
 
-function TokTip({ x, y, branches, text }: { x: number; y: number; branches: number; text?: string }) {
+function TokTip({ x, y, branches, text }: { x: number; y: number; branches: number; text: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const { style } = useNearCursor(ref, x, y, TOOLTIP_GAP);
   return (
     <div className="tok-tip" style={style} ref={ref} role="tooltip">
-      {text ?? 'click for forks at this token'}
+      {text}
       {branches > 0 && (
         <span className="tok-tip-sub">
           {branches} branch{branches > 1 ? 'es' : ''} already split here
@@ -242,12 +314,11 @@ function TokTip({ x, y, branches, text }: { x: number; y: number; branches: numb
   );
 }
 
-/** The menu a clicked token opens: view the forks that already split here, or make a new one. */
-function TokenMenu({
+/** The menu a clicked word or gap opens: view the forks that already split there, or make a new one. */
+function ForkMenu({
   x,
   y,
   forks,
-  rootLevel,
   onClose,
   onFork,
   onPick,
@@ -255,11 +326,9 @@ function TokenMenu({
 }: {
   x: number;
   y: number;
-  forks: string[];
-  /** open the node this token belongs to in a new tab or window */
+  forks: Branch[];
+  /** open the node this point belongs to in a new tab or window */
   onOpen: (where: 'tab' | 'window') => void;
-  /** the fork would hang straight off the root, where only you can write */
-  rootLevel: boolean;
   onClose: () => void;
   onFork: (kind: 'generate' | 'write', count: number) => void;
   onPick: (nodeId: string) => void;
@@ -284,45 +353,47 @@ function TokenMenu({
     };
   }, [onClose]);
   const place = useNearCursor(ref, x, y);
-  const label = (id: string) => {
-    const t = (nodes[id]?.messages.map((m) => m.text).join(' ') ?? '').trim().split(/\s+/).slice(0, 6).join(' ');
-    return t ? `${t}…` : '(empty: you write it)';
+  const label = ({ id, from }: Branch) => {
+    const n = nodes[id];
+    const ms = n?.messages ?? [];
+    // a node's own text after the point: only what comes after it
+    const texts = from ? [ms[from.msg]?.text.slice(from.offset) ?? '', ...ms.slice(from.msg + 1).map((m) => m.text)] : ms.map((m) => m.text);
+    const t = texts.join(' ').trim().split(/\s+/).slice(0, 6).join(' ');
+    if (t) return `${t}…`;
+    return ms.some((m) => m.generating) ? '(the model is writing it)' : '(empty: you write it)';
   };
   const act = (fn: () => void) => () => {
     fn();
     onClose();
   };
+  const list = forks.map((b) => (
+    <button key={`${b.id}${b.from ? ':rest' : ''}`} role="menuitem" className="fork-pick" onClick={act(() => onPick(b.id))}>
+      {label(b)}
+    </button>
+  ));
   return (
     <div className={`node-menu${place.subClass}`} style={place.style} ref={ref} role="menu" onClick={(e) => e.stopPropagation()}>
       <div className="has-sub" ref={viewRow} onPointerEnter={(e) => e.pointerType === 'mouse' && forks.length && setSub('view')} onPointerLeave={(e) => e.pointerType === 'mouse' && setSub(null)}>
         <button role="menuitem" disabled={!forks.length} aria-haspopup="menu" onClick={() => forks.length && setSub('view')}>
-          view forks at this token <span className="chev">›</span>
+          view forks here <span className="chev">›</span>
         </button>
-        {sub === 'view' && forks.length > 0 && (
-          <Flyout anchor={viewRow}>
-            {forks.map((id) => (
-              <button key={id} role="menuitem" onClick={act(() => onPick(id))}>
-                {label(id)}
-              </button>
-            ))}
-          </Flyout>
-        )}
+        {sub === 'view' && forks.length > 0 && <Flyout anchor={viewRow}>{list}</Flyout>}
       </div>
-      {/* the same choices as "fork from here" on a canvas node, made at this token */}
+      {/* the same choices as "fork from here" on a canvas node, made at this point */}
       <div className="has-sub" ref={newRow} onPointerEnter={(e) => e.pointerType === 'mouse' && setSub('new')} onPointerLeave={(e) => e.pointerType === 'mouse' && setSub(null)}>
         <button role="menuitem" aria-haspopup="menu" onClick={() => setSub('new')}>
-          new fork at this token <span className="chev">›</span>
+          new fork here <span className="chev">›</span>
         </button>
         {sub === 'new' && (
           <Flyout anchor={newRow}>
-            <button role="menuitem" disabled={rootLevel} onClick={act(() => onFork('generate', 1))}>
+            <button role="menuitem" onClick={act(() => onFork('generate', 1))}>
               generate 1 branch
             </button>
-            <button role="menuitem" disabled={rootLevel} onClick={act(() => onFork('generate', 3))}>
+            <button role="menuitem" onClick={act(() => onFork('generate', 3))}>
               generate 3 branches
             </button>
             <button role="menuitem" onClick={act(() => onFork('write', 1))}>
-              write the next message
+              write it yourself
             </button>
           </Flyout>
         )}
@@ -345,7 +416,7 @@ function TokenMenu({
 }
 
 function Messages({ tab }: { tab: Tab }) {
-  const { bubbles, forks, forkKids, endContinues } = useConversation(tab.headId);
+  const { pieces, forks, forkKids } = useConversation(tab.headId);
   // only the branches that carry on from the very end of the conversation get the tree
   const endKids = useLoom((s) => {
     const head = s.nodes[tab.headId];
@@ -357,18 +428,17 @@ function Messages({ tab }: { tab: Tab }) {
     });
     return kids.length ? kids.join(',') : NO_KIDS;
   }).split(',').filter(Boolean);
+  // why a reply that was asked for has no words yet (the engine sleeps when nobody uses it; a busy one has a line)
+  const holdup = useApi((a) => (a.holdup === 'waking' ? 'the engine is waking up…' : a.holdup === 'queued' ? 'in line for the engine…' : ''));
+  const busy = useLoom((s) => !!s.nodes[tab.headId]?.messages.some((m) => m.generating));
   const menuOpenedAt = useRef(0);
-  const [menu, setMenu] = useState<{
-    x: number;
-    y: number;
-    nodeId: string;
-    msg: number;
-    offset: number;
-  } | null>(null);
+  const [menu, setMenu] = useState<(TreePoint & { x: number; y: number; top: boolean; word: boolean }) | null>(null);
   const forkAtPoint = useLoom((s) => s.forkAtPoint);
   const ref = useRef<HTMLDivElement>(null);
-  const [tip, setTip] = useState<{ x: number; y: number; branches: number; text?: string } | null>(null);
+  const [tip, setTip] = useState<{ x: number; y: number; branches: number; text: string } | null>(null);
   const stick = useRef(true);
+  /** where the chat last scrolled itself to: a scroll to there is not you looking around */
+  const autoTop = useRef(-1);
   const tipTimer = useRef<number>();
   const tipFor = useRef<HTMLElement | null>(null);
   const cursor = useRef({ x: 0, y: 0 });
@@ -377,20 +447,31 @@ function Messages({ tab }: { tab: Tab }) {
     window.clearTimeout(tipTimer.current);
     setTip(null);
   };
-  const textLen = bubbles.reduce((a, b) => a + b.pieces.reduce((x, p) => x + p.text.length, 0), 0);
+  const toEnd = () => {
+    const el = ref.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    autoTop.current = el.scrollTop;
+  };
+  const textLen = pieces.reduce((a, p) => a + p.text.length, 0);
 
   useLayoutEffect(() => {
-    const el = ref.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [textLen, bubbles.length]);
+    if (stick.current) toEnd();
+  }, [textLen, pieces.length]);
 
   useEffect(() => {
     stick.current = true;
-    const el = ref.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    toEnd();
   }, [tab.headId]);
 
-  const target = (e: React.SyntheticEvent) => (e.target as HTMLElement).closest<HTMLElement>('.tok, .tag');
+  // what can be clicked: any word, and the gaps above and below the text
+  const target = (e: React.SyntheticEvent) => (e.target as HTMLElement).closest<HTMLElement>('.gap, .tok');
+  const tipTarget = (e: React.SyntheticEvent) => (e.target as HTMLElement).closest<HTMLElement>('[data-tip], .tok');
+  const open = (e: React.MouseEvent, t: HTMLElement) => {
+    hideTip();
+    menuOpenedAt.current = performance.now();
+    setMenu({ x: e.clientX, y: e.clientY, nodeId: t.dataset.n!, msg: Number(t.dataset.m), offset: Number(t.dataset.o), top: !!t.dataset.top, word: t.classList.contains('tok') });
+  };
 
   return (
     <div
@@ -399,6 +480,8 @@ function Messages({ tab }: { tab: Tab }) {
       onScroll={(e) => {
         const el = e.currentTarget;
         stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+        // the chat following the text as it is written: menus and tips stay open
+        if (Math.abs(el.scrollTop - autoTop.current) < 2) return;
         hideTip();
         // only a scroll you make closes the menu, not one caused by the click that opened it
         if (performance.now() - menuOpenedAt.current > 300) setMenu(null);
@@ -408,7 +491,7 @@ function Messages({ tab }: { tab: Tab }) {
       }}
       onMouseOver={(e) => {
         cursor.current = { x: e.clientX, y: e.clientY };
-        const t = target(e);
+        const t = tipTarget(e);
         if (!t) {
           tipFor.current = null;
           window.clearTimeout(tipTimer.current);
@@ -419,51 +502,49 @@ function Messages({ tab }: { tab: Tab }) {
         window.clearTimeout(tipTimer.current);
         setTip(null);
         tipTimer.current = window.setTimeout(() => {
-          setTip({ ...cursor.current, branches: Number(t.dataset.b ?? 0), text: t.dataset.tip });
+          setTip({ ...cursor.current, branches: Number(t.dataset.b ?? 0), text: t.dataset.tip ?? 'click to fork at this word' });
         }, TOOLTIP_DELAY_MS);
       }}
       onMouseLeave={hideTip}
       onContextMenu={(e) => {
-        e.preventDefault();
         const t = target(e);
         if (!t) return;
-        hideTip();
-        menuOpenedAt.current = performance.now();
-        setMenu({ x: e.clientX, y: e.clientY, nodeId: t.dataset.n!, msg: Number(t.dataset.m), offset: Number(t.dataset.o) });
+        e.preventDefault();
+        open(e, t);
       }}
       onClick={(e) => {
         const t = target(e);
-        if (!t) return;
-        hideTip();
-        // text tokens and the ‹u›/‹as› tags are the same thing: a point in the text. Both open the menu.
-        menuOpenedAt.current = performance.now();
-        setMenu({
-          x: e.clientX,
-          y: e.clientY,
-          nodeId: t.dataset.n!,
-          msg: Number(t.dataset.m),
-          offset: Number(t.dataset.o),
-        });
+        if (t) open(e, t);
       }}
     >
-      {bubbles.length === 0 && (
+      {pieces.length === 0 ? (
         <p className="msgs-empty">
-          Nothing here yet. Write the first message below.
+          Nothing here yet. Write the first words below, or let the model start. <RobotButton tabId={tab.id} off={busy} />
         </p>
+      ) : (
+        (() => {
+          const first = pieces[0];
+          const last = pieces[pieces.length - 1];
+          const live = pieces.find((p) => p.generating);
+          const tree = endKids.length > 0;
+          return (
+            <>
+              <Gap at={{ nodeId: first.nodeId, msg: first.msg, offset: 0 }} top branches={forks.get(markKey(first.nodeId, first.msg, 0, true)) ?? 0} />
+              <TextView pieces={pieces} forks={forks} waiting={!!live && !live.text ? holdup : ''} tail={<RobotButton tabId={tab.id} off={busy} />} />
+              {tree && <ForkTree kids={endKids} onPick={(id) => useLoom.getState().goToNode(tab.id, id)} />}
+              {!last.generating && (
+                <Gap at={{ nodeId: last.nodeId, msg: last.msg, offset: last.text.length }} branches={forks.get(markKey(last.nodeId, last.msg, last.text.length)) ?? 0} quiet={tree} />
+              )}
+            </>
+          );
+        })()
       )}
-      {bubbles.map((b, i) => (
-        <BubbleView key={`${b.pieces[0].nodeId}:${b.pieces[0].msg}`} bubble={b} forks={forks} continues={i === bubbles.length - 1 && endContinues} />
-      ))}
-      {endKids.length > 0 && <ForkTree kids={endKids} onPick={(id) => useLoom.getState().goToNode(tab.id, id)} />}
       {menu && (
-        <TokenMenu
-          {...menu}
-          forks={forkKids.get(`${menu.nodeId}:${menu.msg}:${menu.offset}`) ?? []}
+        <ForkMenu
+          x={menu.x}
+          y={menu.y}
+          forks={forkKids.get(markKey(menu.nodeId, menu.msg, menu.offset, menu.top)) ?? []}
           onClose={() => setMenu(null)}
-          rootLevel={(() => {
-            const n = useLoom.getState().nodes[menu.nodeId];
-            return !!n && menu.msg === 0 && menu.offset === 0 && !!useLoom.getState().nodes[n.parentId ?? '']?.isRoot;
-          })()}
           onFork={(kind, count) => forkAtPoint(tab.id, menu.nodeId, menu.msg, menu.offset, kind, count)}
           onPick={(id) => useLoom.getState().goToNode(tab.id, id)}
           onOpen={(where) => useLoom.getState().openNodeIn(menu.nodeId, where)}
@@ -474,30 +555,838 @@ function Messages({ tab }: { tab: Tab }) {
   );
 }
 
-const PlusIcon = () => (
-  <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true">
-    <path
-      d="M8 2.75C8 2.47386 7.77614 2.25 7.5 2.25C7.22386 2.25 7 2.47386 7 2.75V7H2.75C2.47386 7 2.25 7.22386 2.25 7.5C2.25 7.77614 2.47386 8 2.75 8H7V12.25C7 12.5261 7.22386 12.75 7.5 12.75C7.77614 12.75 8 12.5261 8 12.25V8H12.25C12.5261 8 12.75 7.77614 12.75 7.5C12.75 7.22386 12.5261 7 12.25 7H8V2.75Z"
-      fill="currentColor"
-      fillRule="evenodd"
-      clipRule="evenodd"
-    />
-  </svg>
-);
+type Choice = [string, boolean, () => void, string?];
 
-/** The + menu beside the chat box: insert a ‹u› / ‹as› token, or let the model carry on from here. */
-function InsertMenu({ tab, x, y, onClose }: { tab: Tab; x: number; y: number; onClose: () => void }) {
+/** One row of the ⋮ menu: a name, the value in use, and a fly-out of the values to pick from. */
+function SettingRow({
+  label,
+  value,
+  choices,
+  about,
+  disabled,
+  title,
+  className,
+  open,
+  setOpen,
+}: {
+  label: string;
+  value?: string;
+  choices: Choice[];
+  about?: string;
+  disabled?: boolean;
+  title?: string;
+  className?: string;
+  open: boolean;
+  setOpen: (o: boolean) => void;
+}) {
   const ref = useRef<HTMLDivElement>(null);
-  const place = useNearCursor(ref, x, y);
-  const canComplete = useLoom((s) => {
-    const h = s.nodes[tab.headId];
-    return !!h && !h.isRoot && h.messages.length > 0 && !h.messages.some((m) => m.generating);
-  });
-  const busy = useLoom((s) => !!s.nodes[tab.headId]?.messages.some((m) => m.generating));
+  return (
+    <div
+      className={`has-sub${className ? ` ${className}` : ''}`}
+      ref={ref}
+      onPointerEnter={(e) => e.pointerType === 'mouse' && !disabled && setOpen(true)}
+      onPointerLeave={(e) => e.pointerType === 'mouse' && setOpen(false)}
+    >
+      <button type="button" role="menuitem" aria-haspopup="menu" disabled={disabled} title={title} onClick={() => !disabled && setOpen(true)}>
+        <span>{label}</span>
+        <span className="chat-menu-val">
+          {value && <span className="chat-menu-val-text">{value}</span>} <span className="chev">›</span>
+        </span>
+      </button>
+      {open && !disabled && (
+        <Flyout anchor={ref}>
+          {about && <div className="menu-about">{about}</div>}
+          {choices.map(([name, on, pick, note]) => (
+            <button
+              key={name}
+              type="button"
+              role="menuitemradio"
+              aria-checked={on}
+              onClick={() => {
+                pick();
+                setOpen(false);
+              }}
+            >
+              {note ? (
+                <span className="menu-choice-text">
+                  <span>{name}</span>
+                  <small className="menu-note">{note}</small>
+                </span>
+              ) : (
+                name
+              )}
+              {on && <span className="tick">✓</span>}
+            </button>
+          ))}
+        </Flyout>
+      )}
+    </div>
+  );
+}
+
+const TRAIT_COLOURS = ['#c488b4', '#86b89a', '#d8a96e', '#7fa8d4', '#d48682', '#a89bd8', '#9ec27b', '#d4b86a'];
+const traitColour = (id: string) => TRAIT_COLOURS[[...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0) % TRAIT_COLOURS.length];
+const fmtW = (w: number) => (w > 0 ? `+${w}` : String(w));
+
+const parseExampleLines = (raw: string) =>
+  raw
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+const parseWordList = (raw: string) =>
+  raw
+    .split(/[\r\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+const appendWordToRaw = (raw: string, word: string): string => {
+  const existing = parseWordList(raw);
+  if (existing.some((w) => w.toLowerCase() === word.toLowerCase())) return raw;
+  return existing.length ? `${existing.join(', ')}, ${word}` : word;
+};
+
+/** Live J-lens Ghost Words tag tray attached to the bottom of the word-steering input. */
+function GhostWordsTray({
+  posWords,
+  negWords,
+  model,
+  disabled,
+  canAddPos,
+  canAddNeg,
+  onAddPos,
+  onAddNeg,
+}: {
+  posWords: string[];
+  negWords: string[];
+  model: string;
+  disabled: boolean;
+  canAddPos: boolean;
+  canAddNeg: boolean;
+  onAddPos: (word: string) => void;
+  onAddNeg: (word: string) => void;
+}) {
+  const lens = ghostLensForModel(model);
+  const [table, setTable] = useState<GhostTable | null>(() => getCachedGhostTable(lens.key));
+  const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    const cached = getCachedGhostTable(lens.key);
+    if (cached) {
+      setTable(cached);
+      setLoading(false);
+      return;
+    }
+    let alive = true;
+    setTable(null);
+    setLoading(true);
+    loadGhostTable(lens.key)
+      .then((t) => {
+        if (alive) setTable(t);
+      })
+      .catch(() => {
+        /* preview is optional; fail silently if offline or asset unavailable */
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [lens.key]);
+
+  const result = useMemo(() => {
+    if (!table || posWords.length === 0) return null;
+    return queryGhostWords(table, posWords, negWords, 'inv_s100', 8, true);
+  }, [table, posWords, negWords]);
+
+  if (posWords.length === 0) return null;
+
+  if (!table) {
+    return loading ? (
+      <div className="ghost-tray">
+        <div className="ghost-head">
+          <span>ghost words</span>
+          <span>loading…</span>
+        </div>
+      </div>
+    ) : null;
+  }
+
+  if (!result || result.words.length === 0) return null;
+
+  return (
+    <div className="ghost-tray" aria-label="Predicted J-lens ghost words">
+      <div className="ghost-head">
+        <span title="Top words predicted to get boosted by the regularised-inverse J-lens, computed live without running the GPU">
+          ghost words
+        </span>
+        {!lens.exact && <span className="ghost-model-note">{lens.label} lens</span>}
+      </div>
+      <div className="ghost-tags">
+        {result.words.map((w) => (
+          <span key={w} className="ghost-tag">
+            <button
+              type="button"
+              className="ghost-tag-add"
+              disabled={disabled || !canAddPos}
+              title={`Add "${w}" to toward (+) steering words`}
+              onClick={() => onAddPos(w)}
+            >
+              <span>{w}</span>
+              <span className="ghost-plus" aria-hidden="true">+</span>
+            </button>
+            <button
+              type="button"
+              className="ghost-tag-ban"
+              disabled={disabled || !canAddNeg}
+              title={`Push away from "${w}" (add to away − words)`}
+              aria-label={`Exclude ${w}`}
+              onClick={() => onAddNeg(w)}
+            >
+              −
+            </button>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** Streamlined J-lens & custom trait steering flyout inside the ⋮ menu. */
+function TraitsPanel() {
+  const gen = useGen();
+  const engine = useApi((a) => a.engine);
+  const model = useApi((a) => a.model);
+  const cap = useApi((a) => a.traitsCap);
+  const canContrastive = useApi((a) => a.capabilities.includes('contrastive_capture'));
+  const canFewshot = useApi((a) => a.capabilities.includes('fewshot_capture'));
+  const canJpp = useApi((a) => a.capabilities.includes('jpp_capture') || !!a.traitsCap?.jpp);
+  const canJppPullback = useApi(
+    (a) => a.capabilities.includes('jpp_pullback') || (a.traitsCap?.jpp_pullbacks?.length ?? 0) > 1,
+  );
+  const canTraitLayers = useApi((a) => a.capabilities.includes('trait_layers'));
+  const canTraitDose = useApi((a) => a.capabilities.includes('trait_dose_mode'));
+  const traits = useApi((a) => a.traits);
+  const maxSaved = useApi((a) => a.maxSavedTraits);
+  const dials = useApi((a) => a.dials);
+  const maxSteer = useApi((a) => a.maxSteer);
+  const [capMode, setCapMode] = useState<'words' | 'prompt' | 'examples'>('words');
+  const [draft, setDraft] = useState('');
+  const [exName, setExName] = useState('');
+  const [posText, setPosText] = useState('');
+  const [negText, setNegText] = useState('');
+  const [jppName, setJppName] = useState('');
+  const [posWordsRaw, setPosWordsRaw] = useState('');
+  const [negWordsRaw, setNegWordsRaw] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [error, setError] = useState('');
+  const [preview, setPreview] = useState<{ name: string; samples: string[] } | null>(null);
+
+  if (!cap || (!cap.capture && !cap.jpp)) return null;
+
+  const effectiveMode: 'words' | 'prompt' | 'examples' =
+    capMode === 'words' && canJpp
+      ? 'words'
+      : capMode === 'examples' && canContrastive
+        ? 'examples'
+        : capMode === 'prompt' && cap.capture
+          ? 'prompt'
+          : canJpp
+            ? 'words'
+            : cap.capture
+              ? 'prompt'
+              : 'examples';
+
+  const availTraits = traits.filter((t) => !model || t.model === model);
+  const otherModelCount = traits.length - availTraits.length;
+  const active = activeTraitItems(gen.traitMix);
+  const activeCount = Object.keys(active).length;
+  const activeDialCount = Object.keys(gen.dials).filter((id) => gen.dials[id] && dials.some((d) => d.id === id)).length;
+  const slotsFull = activeCount === 0 && activeDialCount >= maxSteer;
+  const mixFull = activeCount >= cap.max_active;
+  const atLimit = traits.length >= maxSaved;
+
+  const OURS_START_W = Math.min(1.6, cap.max);
+  const isOldTranspose = (t: SavedTrait) => t.jpp_pullback === 'transpose' || t.name.endsWith(' (plain J^T)');
+
+  const captureStyles: CaptureStyle[] = cap.capture_styles?.length ? cap.capture_styles : canFewshot ? ['fewshot', 'interview'] : [];
+  const capStyle: CaptureStyle = captureStyles.includes(gen.captureStyle) ? gen.captureStyle : captureStyles[0] ?? 'fewshot';
+  const posLines = parseExampleLines(posText);
+  const negLines = parseExampleLines(negText);
+  const posWords = parseWordList(posWordsRaw);
+  const negWords = parseWordList(negWordsRaw);
+
+  const activateCreated = (id: string, startW?: number) => {
+    const curActive = Object.keys(activeTraitItems(useGen.getState().traitMix)).length;
+    const canActivate = curActive < cap.max_active && (curActive > 0 || activeDialCount < maxSteer);
+    if (canActivate) {
+      const w = Math.min(startW ?? 1, cap.max);
+      if (w > 0) useGen.getState().set({ traitMix: setTraitWeight(useGen.getState().traitMix, id, w, cap.min, cap.max) });
+    }
+  };
+
+  const handleCaptureErr = (e: unknown) => {
+    const err = e as ApiError;
+    if (err.code === 'trait_limit') setError(`limit reached (${err.more.most ?? maxSaved}) — delete one first`);
+    else if (err.code === 'busy') setError('engine busy — wait a moment and try again');
+    else setError(err.message || 'capture failed');
+  };
+
+  const submitCapture = async () => {
+    if (busy) return;
+    if (atLimit) {
+      setError(`limit reached (${maxSaved}/${maxSaved}) — delete one first`);
+      return;
+    }
+    if (effectiveMode === 'examples') {
+      if (!posLines.length || !negLines.length) return;
+      if (posLines.length > 8 || negLines.length > 8) {
+        setError('at most 8 lines on each side');
+        return;
+      }
+      if (posLines.some((s) => s.length > cap.prompt_chars) || negLines.some((s) => s.length > cap.prompt_chars)) {
+        setError(`each line can be at most ${cap.prompt_chars} characters`);
+        return;
+      }
+      if (posLines.reduce((n, s) => n + s.length, 0) > 4000 || negLines.reduce((n, s) => n + s.length, 0) > 4000) {
+        setError('at most 4,000 characters per side');
+        return;
+      }
+      setBusy(true);
+      setError('');
+      try {
+        const created = await captureContrastiveTrait(posLines, negLines, { name: exName, character: gen.character });
+        setExName('');
+        setPosText('');
+        setNegText('');
+        setPreview(null);
+        activateCreated(created.id);
+      } catch (e) {
+        handleCaptureErr(e);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    if (effectiveMode === 'words') {
+      if (!posWords.length) return;
+      if (posWords.length > 16 || negWords.length > 16) {
+        setError('at most 16 words on each side');
+        return;
+      }
+      if (posWords.some((s) => s.length > 48) || negWords.some((s) => s.length > 48)) {
+        setError('each word can be at most 48 characters');
+        return;
+      }
+      setBusy(true);
+      setError('');
+      try {
+        const pb: JppPullback | undefined = canJppPullback ? 'inv_s100' : undefined;
+        const created = await captureJppTrait(posWords, negWords, {
+          name: jppName,
+          character: gen.character,
+          ...(pb ? { jppPullback: pb } : {}),
+        });
+        setJppName('');
+        setPosWordsRaw('');
+        setNegWordsRaw('');
+        setPreview(null);
+        useGen.getState().set({
+          sigmaMode: 'off',
+          sigmaBlend: 0,
+          traitWorld: null,
+          traitKeep: 0,
+          traitFlat: 0,
+          traitCut: 0,
+          ...(canTraitDose ? { traitDose: 's1_ctrl' as const } : {}),
+        });
+        activateCreated(created.id, OURS_START_W);
+      } catch (e) {
+        handleCaptureErr(e);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
+    const prompt = draft.trim();
+    if (!prompt) return;
+    setBusy(true);
+    setError('');
+    try {
+      const created = await captureTrait(prompt, {
+        character: gen.character,
+        ...(captureStyles.length ? { captureStyle: capStyle } : {}),
+      });
+      setDraft('');
+      setPreview(created.samples?.length ? { name: created.name, samples: created.samples } : null);
+      activateCreated(created.id);
+    } catch (e) {
+      handleCaptureErr(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeSaved = async (id: string) => {
+    if (deleting) return;
+    setDeleting(id);
+    setError('');
+    try {
+      await deleteTrait(id);
+      if (useGen.getState().traitWorld === id) useGen.getState().set({ traitWorld: null });
+      if (id in useGen.getState().traitMix) {
+        const next = { ...useGen.getState().traitMix };
+        delete next[id];
+        useGen.getState().set({ traitMix: next });
+      }
+    } catch (e) {
+      setError((e as ApiError).message || 'delete failed');
+    } finally {
+      setDeleting(null);
+    }
+  };
+
+  const step = (id: string, delta: number) => {
+    const cur = active[id] ?? 0;
+    if (cur === 0 && (mixFull || slotsFull)) return;
+    gen.set({ traitMix: stepTraitWeight(gen.traitMix, id, delta, cap.min, cap.max) });
+  };
+  /** the slider: any push inside the engine's range, to two decimals; 0 takes the trait out of the mix */
+  const setWeight = (id: string, v: number) => {
+    const cur = active[id] ?? 0;
+    if (cur === 0 && (mixFull || slotsFull)) return;
+    const w = Math.round(Math.min(cap.max, Math.max(cap.min, v)) * 100) / 100;
+    const next = { ...gen.traitMix };
+    if (w === 0) delete next[id];
+    else next[id] = w;
+    gen.set({ traitMix: next });
+  };
+
+  const canSubmit =
+    effectiveMode === 'examples'
+      ? posLines.length > 0 && negLines.length > 0
+      : effectiveMode === 'words'
+        ? posWords.length > 0
+        : !!draft.trim();
+
+  const tabCount = (canJpp ? 1 : 0) + (cap.capture ? 1 : 0) + (canContrastive ? 1 : 0);
+
+  return (
+    <div className="traits-body" onPointerDown={(e) => e.stopPropagation()}>
+      <div className="menu-head traits-head">
+        <span>{canJpp ? 'j-lens steering' : 'custom traits'}</span>
+        <span className="traits-badge" title={`${traits.length} of ${maxSaved} saved traits${model ? ` · ${model}` : ''}`}>
+          {traits.length}/{maxSaved}
+        </span>
+      </div>
+      <div className="traits-create">
+        {tabCount > 1 && (
+          <div className="traits-ctl">
+            <span>mode</span>
+            <span className="traits-seg">
+              {canJpp && (
+                <button
+                  type="button"
+                  className={`traits-seg-btn${effectiveMode === 'words' ? ' on' : ''}`}
+                  disabled={busy}
+                  onClick={() => {
+                    setCapMode('words');
+                    setError('');
+                  }}
+                >
+                  words
+                </button>
+              )}
+              {cap.capture && (
+                <button
+                  type="button"
+                  className={`traits-seg-btn${effectiveMode === 'prompt' ? ' on' : ''}`}
+                  disabled={busy}
+                  onClick={() => {
+                    setCapMode('prompt');
+                    setError('');
+                  }}
+                >
+                  from prompt
+                </button>
+              )}
+              {canContrastive && (
+                <button
+                  type="button"
+                  className={`traits-seg-btn${effectiveMode === 'examples' ? ' on' : ''}`}
+                  disabled={busy}
+                  onClick={() => {
+                    setCapMode('examples');
+                    setError('');
+                  }}
+                >
+                  from examples
+                </button>
+              )}
+            </span>
+          </div>
+        )}
+        {effectiveMode === 'prompt' ? (
+          <>
+            <input
+              type="text"
+              className="traits-input"
+              value={draft}
+              maxLength={cap.prompt_chars}
+              disabled={busy}
+              placeholder="describe a trait (e.g. dry wit, tired keeper)…"
+              aria-label="New trait description"
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void submitCapture();
+                }
+              }}
+            />
+            {captureStyles.length > 1 && (
+              <div className="traits-ctl">
+                <span title="Few-shot teaches raw base models by example; interview uses a character brief">style</span>
+                <span className="traits-seg">
+                  {captureStyles.map((st) => (
+                    <button
+                      key={st}
+                      type="button"
+                      className={`traits-seg-btn${capStyle === st ? ' on' : ''}`}
+                      disabled={busy}
+                      onClick={() => gen.set({ captureStyle: st })}
+                    >
+                      {st === 'fewshot' ? 'few-shot' : 'interview'}
+                    </button>
+                  ))}
+                </span>
+              </div>
+            )}
+          </>
+        ) : effectiveMode === 'words' ? (
+          <>
+            <input
+              type="text"
+              className="traits-input"
+              value={jppName}
+              maxLength={cap.name_chars}
+              disabled={busy}
+              placeholder="name (optional, e.g. ocean, gothic)…"
+              aria-label="Word trait name"
+              onChange={(e) => setJppName(e.target.value)}
+            />
+            <div className="ghost-box">
+              <input
+                type="text"
+                className="traits-input ghost-input"
+                value={posWordsRaw}
+                disabled={busy}
+                placeholder="toward (+) words: ocean, salt, waves"
+                aria-label="Positive J++ words"
+                onChange={(e) => setPosWordsRaw(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void submitCapture();
+                  }
+                }}
+              />
+              <GhostWordsTray
+                posWords={posWords}
+                negWords={negWords}
+                model={model}
+                disabled={busy}
+                canAddPos={posWords.length < 16}
+                canAddNeg={negWords.length < 16}
+                onAddPos={(w) => setPosWordsRaw((prev) => appendWordToRaw(prev, w))}
+                onAddNeg={(w) => setNegWordsRaw((prev) => appendWordToRaw(prev, w))}
+              />
+            </div>
+            <input
+              type="text"
+              className="traits-input"
+              value={negWordsRaw}
+              disabled={busy}
+              placeholder="away (−) words (optional)"
+              aria-label="Negative J++ words"
+              onChange={(e) => setNegWordsRaw(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void submitCapture();
+                }
+              }}
+            />
+            <div className="traits-status">
+              <span>
+                {posWords.length} + / {negWords.length} − words · instant
+              </span>
+            </div>
+          </>
+        ) : (
+          <>
+            <input
+              type="text"
+              className="traits-input"
+              value={exName}
+              maxLength={cap.name_chars}
+              disabled={busy}
+              placeholder="name (optional, e.g. pirate, terse)…"
+              aria-label="Example trait name"
+              onChange={(e) => setExName(e.target.value)}
+            />
+            <textarea
+              className="traits-area"
+              rows={3}
+              value={posText}
+              disabled={busy}
+              placeholder="toward (+) — 1–8 lines of the voice you want, one per line"
+              aria-label="Positive example lines"
+              onChange={(e) => setPosText(e.target.value)}
+            />
+            <textarea
+              className="traits-area"
+              rows={3}
+              value={negText}
+              disabled={busy}
+              placeholder="away (−) — 1–8 plain or opposite lines, one per line"
+              aria-label="Negative example lines"
+              onChange={(e) => setNegText(e.target.value)}
+            />
+            <div className="traits-status">
+              <span>
+                {posLines.length} + / {negLines.length} − lines (max 8 each)
+              </span>
+            </div>
+          </>
+        )}
+        <div className="traits-actions">
+          <button
+            type="button"
+            className="traits-act"
+            disabled={!canSubmit || busy || atLimit}
+            title={
+              atLimit
+                ? `At the limit of ${maxSaved} traits — delete one first`
+                : effectiveMode === 'words'
+                  ? 'Build a regularised-inverse J-lens steering vector from these words (no generation)'
+                  : effectiveMode === 'examples'
+                    ? 'Build a steering vector from your positive vs negative examples'
+                    : 'Generate 4 short lines on the engine to capture this trait'
+            }
+            onClick={() => void submitCapture()}
+          >
+            {busy ? 'building…' : effectiveMode === 'words' ? '+ add steering' : '+ save trait'}
+          </button>
+        </div>
+        {busy && (
+          <div className="traits-status">
+            <span>
+              {engine !== 'ready'
+                ? 'waking engine…'
+                : effectiveMode === 'words'
+                  ? 'building J-lens steering vector…'
+                  : effectiveMode === 'examples'
+                    ? 'reading example states…'
+                    : 'capturing 4 samples…'}
+            </span>
+          </div>
+        )}
+        {error && <div className="traits-error">{error}</div>}
+        {preview && (
+          <div className="traits-samples">
+            <div className="traits-samples-head">
+              <span>how “{preview.name}” sounds</span>
+              <button type="button" className="traits-del" aria-label="Dismiss samples" onClick={() => setPreview(null)}>
+                ×
+              </button>
+            </div>
+            {preview.samples.map((line, i) => (
+              <div key={i} className="traits-sample-line">
+                {line}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <div className="traits-list">
+        {availTraits.length === 0 && (
+          <div className="traits-empty">no saved steering vectors yet — type a few words above to create one</div>
+        )}
+        {availTraits.map((t) => {
+          const w = active[t.id] ?? 0;
+          const blocked = w === 0 && (mixFull || slotsFull);
+          const blockTip = slotsFull
+            ? `steering slots full (${maxSteer}) — turn off a dial first`
+            : mixFull
+              ? `at most ${cap.max_active} traits in a mix`
+              : '';
+          const tip = t.prompt
+            ? `${t.prompt}${t.tokens ? ` · ${t.tokens} tok` : ''}`
+            : t.pos_words?.length
+              ? `words: ${t.pos_words.join(', ')}${t.neg_words?.length ? ` vs ${t.neg_words.join(', ')}` : ''}`
+              : `${t.pos_texts?.length ?? 0}+ / ${t.neg_texts?.length ?? 0}− examples${t.tokens ? ` · ${t.tokens} tok` : ''}`;
+          return (
+            <div key={t.id} className={`traits-row${w !== 0 ? ' on' : ''}`}>
+              <span className="traits-info" title={tip}>
+                <span className="traits-dot" style={{ background: traitColour(t.id) }} />
+                <span className="traits-label">{t.name}</span>
+                {isOldTranspose(t) && <span className="traits-tag">old J^T</span>}
+              </span>
+              <span className="traits-step">
+                <button
+                  type="button"
+                  className="traits-step-btn"
+                  aria-label={`Less ${t.name}`}
+                  title={blocked ? blockTip : `Less ${t.name}`}
+                  disabled={blocked || w <= cap.min}
+                  onClick={() => step(t.id, -1)}
+                >
+                  −
+                </button>
+                <span className={`traits-w${w !== 0 ? ' active' : ''}`}>{fmtW(w)}</span>
+                <button
+                  type="button"
+                  className="traits-step-btn"
+                  aria-label={`More ${t.name}`}
+                  title={blocked ? blockTip : `More ${t.name}`}
+                  disabled={blocked || w >= cap.max}
+                  onClick={() => step(t.id, 1)}
+                >
+                  +
+                </button>
+                <button
+                  type="button"
+                  className="traits-del"
+                  title={`Delete ${t.name}`}
+                  aria-label={`Delete ${t.name}`}
+                  disabled={deleting === t.id}
+                  onClick={() => void removeSaved(t.id)}
+                >
+                  ×
+                </button>
+              </span>
+              <input
+                type="range"
+                className="traits-slider"
+                aria-label={`Push of ${t.name}`}
+                title={blocked ? blockTip : `Push of ${t.name}: ${fmtW(w)} (drag; 0 is off)`}
+                min={cap.min}
+                max={cap.max}
+                step={0.05}
+                value={w}
+                disabled={blocked}
+                style={{ accentColor: traitColour(t.id) }}
+                onChange={(e) => setWeight(t.id, Number(e.target.value))}
+              />
+            </div>
+          );
+        })}
+        {otherModelCount > 0 && (
+          <div className="traits-empty">
+            +{otherModelCount} saved on another model
+          </div>
+        )}
+      </div>
+
+      {(canTraitLayers || canTraitDose || activeCount > 0) && (
+        <div className="traits-sigma">
+          {canTraitLayers && (
+            <div className="traits-ctl">
+              <span title="Which transformer layers to steer across: all layers, middle layers (world/theme), or late layers (phrasing/imagery)">
+                layers
+              </span>
+              <span className="traits-seg">
+                {LAYER_BANDS.map((b: LayerBand) => (
+                  <button
+                    key={b}
+                    type="button"
+                    className={`traits-seg-btn${gen.traitLayerBand === b ? ' on' : ''}`}
+                    onClick={() => gen.set({ traitLayerBand: b })}
+                  >
+                    {layerBandLabel(b)}
+                  </button>
+                ))}
+              </span>
+            </div>
+          )}
+          {canTraitDose && (
+            <div className="traits-ctl">
+              <span title="thermostat backs off automatically once the concept lands in the scene; natural keeps a steady calibrated push; legacy is the gentler shared cap">
+                dose
+              </span>
+              <span className="traits-seg">
+                {DOSE_MODES.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`traits-seg-btn${gen.traitDose === m ? ' on' : ''}`}
+                    onClick={() => gen.set({ traitDose: m })}
+                  >
+                    {doseModeLabel(m)}
+                  </button>
+                ))}
+              </span>
+            </div>
+          )}
+          {activeCount > 0 && (
+            <div className="traits-foot">
+              <span className="traits-count">
+                {activeCount}/{cap.max_active} active
+              </span>
+              <button type="button" className="traits-mini" onClick={() => gen.set({ traitMix: {} })}>
+                clear mix
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+/**
+ * The ⋮ menu beside the chat box: whether the model carries the text on by itself when you send
+ * what you typed, and how the engine writes.
+ */
+function ChatMenu({ at, anchor, onClose }: { at: { right: number; bottom: number }; anchor: RefObject<HTMLElement>; onClose: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const traitsRow = useRef<HTMLDivElement>(null);
+  const [sub, setSub] = useState<string | null>(null);
+  const gen = useGen();
+  const characters = useApi((a) => a.characters);
+  const dials = useApi((a) => a.dials);
+  const maxSteer = useApi((a) => a.maxSteer);
+  const traitsCap = useApi((a) => a.traitsCap);
+  const canSteerLayers = useApi((a) => a.capabilities.includes('steer_layers'));
+  const savedTraits = useApi((a) => a.traits);
+  const model = useApi((a) => a.model);
+  const activeTraits = useMemo(() => activeTraitItems(gen.traitMix), [gen.traitMix, traitsCap, savedTraits, model]);
+  const activeTraitIds = Object.keys(activeTraits);
+  const hasActiveTraits = activeTraitIds.length > 0;
+  const traitsVal =
+    activeTraitIds.length === 0
+      ? 'off'
+      : activeTraitIds.length === 1
+        ? `${savedTraits.find((t) => t.id === activeTraitIds[0])?.name ?? activeTraitIds[0]} ${fmtW(activeTraits[activeTraitIds[0]])}`
+        : `${activeTraitIds.length} active`;
+  const auto = useChatPrefs((s) => s.autoPrompt);
+  const setPrefs = useChatPrefs((s) => s.set);
+  const setHoverSub = (next: string | null) => setSub((cur) => (cur === 'traits' ? cur : next));
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     const onDown = (e: PointerEvent) => {
-      if (ref.current && !ref.current.contains(e.target as globalThis.Node)) onClose();
+      const t = e.target as globalThis.Node;
+      // (the ⋮ button closes it itself)
+      if (ref.current && !ref.current.contains(t) && !anchor.current?.contains(t)) {
+        onClose();
+        return;
+      }
+      if (traitsRow.current && !traitsRow.current.contains(t)) {
+        setSub((cur) => (cur === 'traits' ? null : cur));
+      }
     };
     window.addEventListener('keydown', onKey);
     window.addEventListener('pointerdown', onDown, true);
@@ -505,46 +1394,184 @@ function InsertMenu({ tab, x, y, onClose }: { tab: Tab; x: number; y: number; on
       window.removeEventListener('keydown', onKey);
       window.removeEventListener('pointerdown', onDown, true);
     };
-  }, [onClose]);
-  const L = useLoom.getState();
-  const act = (fn: () => void) => () => {
-    fn();
-    onClose();
-  };
+  }, [onClose, anchor]);
   return (
-    <div className="node-menu" style={place.style} ref={ref} role="menu">
-      <button role="menuitem" disabled={busy} onClick={act(() => L.insertToken(tab.id, 'user'))}>
-        insert user token ‹u›
-      </button>
-      <button role="menuitem" disabled={busy} onClick={act(() => L.insertToken(tab.id, 'model'))}>
-        insert assistant token ‹as›
-      </button>
-      <button role="menuitem" disabled={!canComplete} onClick={act(() => L.completeHere(tab.id))}>
-        prompt the model to complete from here
-      </button>
+    <div className="node-menu chat-menu" style={at} ref={ref} role="menu">
+      <div className="chat-menu-row">
+        <span id="auto-prompt-label">the model carries on when you send</span>
+        <button type="button" role="switch" className="switch" aria-checked={auto} aria-labelledby="auto-prompt-label" onClick={() => setPrefs({ autoPrompt: !auto })}>
+          <span className="knob" />
+        </button>
+      </div>
+      {/* how the engine writes: a reply under other settings than its node's starts a new node */}
+      {(
+        [
+          ['temp', 'temperature:', String(gen.temperature), TEMPERATURES.map((t) => [String(t), t === gen.temperature, () => gen.set({ temperature: t })])],
+          ['count', 'the engine writes:', tokensWords(gen.tokens), TOKEN_COUNTS.map((n) => [tokensWords(n), n === gen.tokens, () => gen.set({ tokens: n })])],
+          ['repeat', 'repeat damper:', gen.repeat === 1 ? 'off' : String(gen.repeat), REPEATS.map((r) => [r === 1 ? 'off' : String(r), r === gen.repeat, () => gen.set({ repeat: r })])],
+          ['stop', 'a reply ends at:', stopWords(gen.stop), STOPS.map(([s, w]) => [w, s === gen.stop, () => gen.set({ stop: s })])],
+          // the engine's own characters (from GET /v1/engine)
+          ...(characters.length
+            ? (() => {
+                const hasNamedQwen = characters.some((c) => c.id === 'qwen3-8b-base');
+                const baseLabel = hasNamedQwen
+                  ? 'none'
+                  : !gen.character && model && !/stand-in|dev|mock|fake/i.test(model)
+                    ? model
+                    : characters.some((c) => c.id.includes('8b'))
+                      ? 'Qwen3-8B Base'
+                      : 'none';
+                const baseAbout =
+                  baseLabel === 'none' ? undefined : 'Untouched Qwen3-8B-Base model (zero system prompt) with fineweb200 J-lens.';
+                const curChar = characters.find((c) => c.id === gen.character);
+                return [
+                  [
+                    'char',
+                    'character:',
+                    curChar?.name ?? baseLabel,
+                    [null, ...characters].map((c): Choice => [
+                      c?.name ?? baseLabel,
+                      (c?.id ?? null) === (curChar ? gen.character : null),
+                      () => gen.set({ character: c?.id ?? null }),
+                      c?.about ?? baseAbout,
+                    ]),
+                  ],
+                ];
+              })()
+            : []),
+        ] as [string, string, string, Choice[], string?][]
+      ).map(([id, label, value, choices, about]) => (
+        <SettingRow key={id} label={label} value={value} choices={choices} about={about} open={sub === id} setOpen={(o) => setHoverSub(o ? id : null)} />
+      ))}
+      {/* steering: one vector picker + one strength dial by default, with "+ add vector" to stack more */}
+      {dials.length > 0 &&
+        (() => {
+          const active = Object.keys(gen.dials).filter((id) => gen.dials[id] && dials.some((d) => d.id === id));
+          const unused = dials.filter((d) => !active.includes(d.id));
+          if (active.length === 0) {
+            return (
+              <>
+                <SettingRow
+                  label="steering:"
+                  value="off"
+                  choices={[
+                    ['off', true, () => gen.set({ dials: {} })],
+                    ...dials.map((d): Choice => [d.name, false, () => gen.set({ dials: setDialStrength(gen.dials, d.id, defaultDialStrength(d)) }), d.about]),
+                  ]}
+                  open={sub === 'steer:0'}
+                  setOpen={(o) => setHoverSub(o ? 'steer:0' : null)}
+                />
+                <SettingRow
+                  label="strength:"
+                  value="off"
+                  choices={[]}
+                  disabled
+                  title="pick a steering vector first"
+                  className="steer-sub"
+                  open={false}
+                  setOpen={() => {}}
+                />
+              </>
+            );
+          }
+          return (
+            <>
+              {active.map((id) => {
+                const d = dials.find((x) => x.id === id)!;
+                const v = gen.dials[id];
+                const steps = d.tested == null ? dialSteps(d) : [d.tested, ...dialSteps(d).filter((x) => x !== d.tested)];
+                const offLabel = active.length === 1 ? 'off' : 'remove';
+                const vecChoices: Choice[] = [
+                  [offLabel, false, () => gen.set({ dials: removeDial(gen.dials, id) })],
+                  [d.name, true, () => {}, d.about],
+                  ...unused.map((u): Choice => [u.name, false, () => gen.set({ dials: replaceDial(gen.dials, id, u) }), u.about]),
+                ];
+                const strChoices: Choice[] = steps.map((x): Choice => {
+                  const tag = x === 0 ? '0 · off' : (x > 0 ? '+' : '') + x + (x === d.tested ? ' · tested' : '');
+                  return [tag, x === v, () => gen.set({ dials: setDialStrength(gen.dials, id, x) })];
+                });
+                const bandChoices = canSteerLayers && d.layers && d.layers.length > 3 ? availableLayerBands(d.layers) : [];
+                const activeBand: LayerBand = gen.dialBands?.[id] ?? 'all';
+                return (
+                  <div key={id} className="steer-pair">
+                    <SettingRow
+                      label="steering:"
+                      value={d.name}
+                      choices={vecChoices}
+                      open={sub === `steer-vec:${id}`}
+                      setOpen={(o) => setHoverSub(o ? `steer-vec:${id}` : null)}
+                    />
+                    <SettingRow
+                      label="strength:"
+                      value={(v > 0 ? '+' : '') + v}
+                      choices={strChoices}
+                      about={d.about}
+                      className="steer-sub"
+                      open={sub === `steer-val:${id}`}
+                      setOpen={(o) => setHoverSub(o ? `steer-val:${id}` : null)}
+                    />
+                    {bandChoices.length > 1 && (
+                      <SettingRow
+                        label="layers:"
+                        value={`${layerBandLabel(activeBand)} (${bandChoices.find((x) => x.band === activeBand)?.count ?? d.layers!.length}L)`}
+                        choices={bandChoices.map(
+                          (b): Choice => [
+                            `${layerBandLabel(b.band)} · ${b.count} layers`,
+                            b.band === activeBand,
+                            () => gen.set({ dialBands: { ...gen.dialBands, [id]: b.band } }),
+                          ],
+                        )}
+                        className="steer-sub"
+                        open={sub === `steer-band:${id}`}
+                        setOpen={(o) => setHoverSub(o ? `steer-band:${id}` : null)}
+                      />
+                    )}
+                  </div>
+                );
+              })}
+              {unused.length > 0 && active.length + (hasActiveTraits ? 1 : 0) < maxSteer && (
+                <SettingRow
+                  label="+ add steering vector"
+                  choices={unused.map((u): Choice => [u.name, false, () => gen.set({ dials: setDialStrength(gen.dials, u.id, defaultDialStrength(u)) }), u.about])}
+                  className="steer-add"
+                  open={sub === 'steer:add'}
+                  setOpen={(o) => setHoverSub(o ? 'steer:add' : null)}
+                />
+              )}
+            </>
+          );
+        })()}
+      {/* J-lens & custom trait steering (click-to-open, stays open until clicking outside) */}
+      {traitsCap && (traitsCap.capture || traitsCap.jpp) && (
+        <div className="has-sub" ref={traitsRow}>
+          <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={sub === 'traits'} onClick={() => setSub((cur) => (cur === 'traits' ? null : 'traits'))}>
+            <span>{traitsCap?.jpp ? 'j-lens:' : 'traits:'}</span>
+            <span className="chat-menu-val">
+              {hasActiveTraits && <span className="traits-dot" style={{ background: traitColour(activeTraitIds[0]) }} />}
+              <span className="chat-menu-val-text">{traitsVal}</span> <span className="chev">›</span>
+            </span>
+          </button>
+          {sub === 'traits' && (
+            <Flyout anchor={traitsRow} className="traits-panel">
+              <TraitsPanel />
+            </Flyout>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
 function Composer({ tab }: { tab: Tab }) {
   const [text, setText] = useState('');
-  const [plusMenu, setPlusMenu] = useState<{ x: number; y: number } | null>(null);
-  // an open token at the end of the chat: what you type goes into it, in its role
-  const openRole = useLoom((s) => {
-    const h = s.nodes[tab.headId];
-    const last = h?.messages[h.messages.length - 1];
-    return last && !last.text && !last.generating ? last.role : null;
-  });
+  const [menu, setMenu] = useState<{ right: number; bottom: number } | null>(null);
+  const auto = useChatPrefs((s) => s.autoPrompt);
+  // the model is writing in this chat (or waiting to): the send button stops it
+  const busy = useLoom((s) => !!s.nodes[tab.headId]?.messages.some((m) => m.generating));
   const send = useLoom((s) => s.sendMessage);
   const focusRequest = useLoom((s) => s.focusRequest);
   const ref = useRef<HTMLTextAreaElement>(null);
-  const continuing = useLoom((s) => {
-    const head = s.nodes[tab.headId];
-    if (!head || head.messages.length || !head.forkAt) return null;
-    const ps = piecesFor(s.nodes, tab.headId);
-    const last = ps[ps.length - 1];
-    return last?.role === 'user' ? last.text.trim().split(/\s+/).slice(-4).join(' ') : null;
-  });
+  const dots = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (focusRequest?.tabId === tab.id) ref.current?.focus();
@@ -558,8 +1585,8 @@ function Composer({ tab }: { tab: Tab }) {
   }, [text]);
 
   const submit = () => {
-    if (!text.trim()) return;
-    send(tab.id, text);
+    if (busy || !text.trim()) return;
+    send(tab.id, text, auto);
     setText('');
   };
 
@@ -571,46 +1598,60 @@ function Composer({ tab }: { tab: Tab }) {
         submit();
       }}
     >
-      {continuing && <p className="composer-hint">continuing your message after “…{continuing}”</p>}
-      {openRole && !continuing && <p className="composer-hint">writing as {openRole === 'model' ? 'the assistant ‹as›' : 'the user ‹u›'}</p>}
       <div className="composer-row">
-      <button
-        type="button"
-        className="composer-plus"
-        title="Insert a token or let the model continue"
-        aria-label="Insert a token or let the model continue"
-        aria-haspopup="menu"
-        onClick={(e) => {
-          const r = e.currentTarget.getBoundingClientRect();
-          setPlusMenu(plusMenu ? null : { x: r.left, y: r.top - 4 });
-        }}
-      >
-        <PlusIcon />
-      </button>
-      <div className="composer-box">
-        <textarea
-          id={`composer-${tab.id}`}
-          ref={ref}
-          rows={1}
-          value={text}
-          placeholder={openRole === 'model' ? 'write as the assistant' : 'chat here'}
-          aria-label="Message this thread"
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault();
-              submit();
-            }
+        <div className="composer-box">
+          <textarea
+            id={`composer-${tab.id}`}
+            ref={ref}
+            rows={1}
+            value={text}
+            placeholder="carry the text on"
+            aria-label="Add to this text"
+            onChange={(e) => setText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
+          />
+          {busy ? (
+            <button key="stop" type="button" className="send stop" aria-label="Stop the model" title="Stop the model" onClick={() => useLoom.getState().stopGenerating(tab.id)}>
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true">
+                <rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor" />
+              </svg>
+            </button>
+          ) : (
+            <button key="send" type="submit" className="send" aria-label="Send" disabled={!text.trim()}>
+              <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+          )}
+        </div>
+        <button
+          type="button"
+          ref={dots}
+          className="composer-dots"
+          title="Chat options"
+          aria-label="Chat options"
+          aria-haspopup="menu"
+          aria-expanded={!!menu}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            // its right edge on the button's, moved right when a narrow chat would push its left side off the window
+            const right = Math.min(window.innerWidth - r.right, window.innerWidth - CHAT_MENU_W - 8);
+            setMenu(menu ? null : { right: Math.max(8, right), bottom: window.innerHeight - r.top + 6 });
           }}
-        />
-        <button type="submit" className="send" aria-label="Send" disabled={!text.trim()}>
-          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
-            <path d="M8 13V3M3.5 7.5 8 3l4.5 4.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+        >
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+            <circle cx="8" cy="3" r="1.5" fill="currentColor" />
+            <circle cx="8" cy="8" r="1.5" fill="currentColor" />
+            <circle cx="8" cy="13" r="1.5" fill="currentColor" />
           </svg>
         </button>
       </div>
-      </div>
-      {plusMenu && <InsertMenu tab={tab} {...plusMenu} onClose={() => setPlusMenu(null)} />}
+      {menu && <ChatMenu at={menu} anchor={dots} onClose={() => setMenu(null)} />}
     </form>
   );
 }
@@ -725,7 +1766,7 @@ function FolderTab({
 
   return (
     <div
-      className={`folder-tab${active ? ' active' : ''}${dragging ? ' dragging' : ''}`}
+      className={`folder-tab${active ? ' active' : ''}${dragging ? ' dragging' : ''}${tab.preview ? ' preview' : ''}`}
       style={{ '--c': c.core, '--f': c.fringe } as CSSProperties}
       data-tab={tab.id}
       data-index={index}

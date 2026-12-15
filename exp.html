@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>tone test</title>
+    <style>
+      :root { --canvas: #121915; --panel: #0f1610; --surface: #212a25; --ink: #eceaef; --soft: rgba(236, 234, 239, 0.66); --faint: rgba(236, 234, 239, 0.13); --lilac: #b9a0bc; --olive: #a3ad7c; }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--canvas); color: var(--ink); font: 15px/1.5 'Helvetica Neue', Helvetica, Arial, sans-serif; }
+      main { max-width: 980px; margin: 0 auto; padding: 26px 16px 80px; }
+      h1 { font-size: 23px; font-weight: 500; margin: 0 0 8px; }
+      h2 { font-size: 18px; font-weight: 500; margin: 30px 0 8px; }
+      h3 { font-size: 13px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--lilac); margin: 22px 0 8px; }
+      p { margin: 0 0 10px; }
+      .note, #n { color: var(--soft); }
+      /* buttons with words on them: the menus' sharp corners */
+      button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--faint); border-radius: 4px; padding: 8px 14px; cursor: pointer; }
+      button:hover:not(:disabled) { border-color: var(--lilac); }
+      button:disabled { opacity: 0.4; cursor: default; }
+      .row { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+      progress { width: 100%; height: 6px; accent-color: var(--olive); }
+      #status { margin: 8px 0; min-height: 22px; }
+      #log { font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; color: var(--soft); background: var(--panel); border: 1px solid var(--faint); border-radius: 4px; padding: 8px 10px; height: 170px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+      table { border-collapse: collapse; width: 100%; margin: 6px 0 10px; display: block; overflow-x: auto; }
+      th, td { text-align: left; padding: 6px 10px 6px 0; border-bottom: 1px solid var(--faint); font-size: 14px; vertical-align: top; }
+      th { color: var(--soft); font-weight: 500; }
+      .mono { font: 12px/1.6 ui-monospace, Menlo, Consolas, monospace; color: var(--soft); overflow-wrap: anywhere; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Tone test</h1>
+      <p>Can a tone be told from the small model's inner numbers, in this browser? Press the button and leave the tab open. The model is the one the loom already downloaded; nothing new is fetched if it is still in this browser's cache.</p>
+      <p id="n"></p>
+      <div class="row">
+        <button id="go" type="button">run the test</button>
+        <button id="save" type="button" disabled>download the results file</button>
+        <button id="copy" type="button" disabled>copy the summary</button>
+      </div>
+      <progress id="bar" value="0" max="1"></progress>
+      <div id="status"></div>
+      <div id="log"></div>
+      <div id="out"></div>
+    </main>
+    <script type="module" src="/src/exp/main.ts"></script>
+  </body>
+</html>

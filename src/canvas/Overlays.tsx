@@ -1,12 +1,18 @@
+import { applySettings, settingsLines } from '../settings';
 import { useEffect, useRef, useState } from 'react';
-import { MAX_WINDOWS, exportMarkdown, hasHiddenBelow, useLoom, useUi } from '../store';
+import { MAX_WINDOWS, contextOf, hasHiddenBelow, useLoom, useUi } from '../store';
 import { useIsMobile } from '../useIsMobile';
 import { useNearCursor } from '../floating';
 import { Flyout } from '../Flyout';
 
 export function NodeTooltip() {
   const hover = useUi((s) => s.hover);
-  if (!hover) return null;
+  const hasText = useLoom((s) => {
+    if (!hover) return false;
+    const n = s.nodes[hover.nodeId];
+    return !!n && !n.isRoot && n.messages.some((m) => m.text.trim().length > 0);
+  });
+  if (!hover || hasText) return null;
   return <NodeTip x={hover.x} y={hover.y} />;
 }
 
@@ -19,6 +25,50 @@ function NodeTip({ x, y }: { x: number; y: number }) {
   return (
     <div className="node-tip" style={style} ref={ref} role="tooltip">
       double click to open, shift + drag to fork
+    </div>
+  );
+}
+
+/** What a node's text was written under, with a button to write under the same again. Opened by the robot on the node. */
+export function NodeSettingsMenu() {
+  const at = useUi((s) => s.settingsMenu);
+  const settings = useLoom((s) => (at ? s.nodes[at.nodeId]?.settings : undefined));
+  const ref = useRef<HTMLDivElement>(null);
+  const close = () => useUi.getState().set({ settingsMenu: null });
+  useEffect(() => {
+    if (!at) return;
+    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && close();
+    const onDown = (e: PointerEvent) => {
+      if (ref.current && !ref.current.contains(e.target as globalThis.Node)) close();
+    };
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('pointerdown', onDown, true);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('pointerdown', onDown, true);
+    };
+  }, [at]);
+  const place = useNearCursor(ref, at?.x ?? 0, at?.y ?? 0);
+  if (!at || !settings) return null;
+  return (
+    <div className="node-menu settings-menu" style={place.style} ref={ref} role="menu">
+      <div className="menu-head">written with</div>
+      {settingsLines(settings).map(([name, value]) => (
+        <div key={name} className="settings-line">
+          <span>{name}</span>
+          <span className="chat-menu-val">{value}</span>
+        </div>
+      ))}
+      <button
+        role="menuitem"
+        onClick={() => {
+          applySettings(settings);
+          useLoom.getState().showToast('These settings are in use now');
+          close();
+        }}
+      >
+        apply these settings
+      </button>
     </div>
   );
 }
@@ -94,25 +144,25 @@ export function NodeMenu() {
   };
 
   const doExport = async () => {
-    const md = exportMarkdown(useLoom.getState().nodes, node.id);
+    const text = contextOf(useLoom.getState().nodes, node.id);
     let copied = false;
     try {
-      await navigator.clipboard.writeText(md);
+      await navigator.clipboard.writeText(text);
       copied = true;
     } catch {
       /* clipboard refused */
     }
     try {
-      const url = URL.createObjectURL(new Blob([md], { type: 'text/markdown' }));
+      const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
       const a = document.createElement('a');
       a.href = url;
-      a.download = `loom-${node.id}.md`;
+      a.download = `loom-${node.id}.txt`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
       /* downloads blocked */
     }
-    L.showToast(copied ? 'Chat copied to clipboard and saved as markdown' : 'Chat saved as markdown');
+    L.showToast(copied ? 'Text copied to clipboard and saved as a file' : 'Text saved as a file');
   };
 
   return (
@@ -144,6 +194,14 @@ export function NodeMenu() {
           </Flyout>
         )}
       </div>
+      <button
+        role="menuitem"
+        disabled={isRoot || !node.messages.length}
+        title="the model writes this node again, from the same point: another branch beside it"
+        onClick={act(() => L.addSibling(node.id))}
+      >
+        add sibling
+      </button>
       <button role="menuitem" disabled={isRoot} onClick={act(() => L.openNodeIn(node.id, 'tab'))}>
         open in new tab
       </button>
@@ -153,7 +211,7 @@ export function NodeMenu() {
         </button>
       )}
       <button role="menuitem" disabled={isRoot} onClick={act(() => void doExport())}>
-        export chat up to this point
+        export the text up to here
       </button>
     </div>
   );

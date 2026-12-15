@@ -1,20 +1,31 @@
 import { create } from 'zustand';
+import { themed } from './theme';
+import { handleUnknownTrait, optsOf, sameSettings, settingsNow, type NodeSettings } from './settings';
+import { setSay, treeChanged } from './api';
 import { streamCompletion, type StreamHandle } from './generate';
+import { clearOffsets, dragGroup, layoutTree, NODE_H, NODE_W, type Kids, type Nodes } from './layout';
+import { glide, stopGlide } from './canvas/glide';
+
+export { NODE_H, NODE_W, ROOT_H, ROOT_W } from './layout';
 
 /*
  * Data model
  * ----------
- * A node holds a stack of chat messages. Sending a message appends to the node you are in.
+ * The loom is one text that branches: the models are base models, which only carry text on, so
+ * there are no speakers or turns. A node holds its stretch of the text as runs (`messages`), each
+ * written by one writer: you typed it, or the model wrote it. The runs simply follow each other.
  * Forking never edits the parent: it makes a new leaf child that remembers where it cut the
- * parent (`forkAt` = message index + char offset). A node's full conversation is
- * its ancestors' messages, each cut at the next child's fork point, then its own messages.
+ * parent (`forkAt` = run index + char offset). A node's full text is its ancestors' runs, each cut
+ * at the next child's fork point, then its own runs.
  */
 
-export type Role = 'user' | 'model';
+/** who wrote a run of text */
+export type Writer = 'you' | 'model';
 
+/** A run of the text with one writer. */
 export interface Message {
-  role: Role;
   text: string;
+  by: Writer;
   generating?: boolean;
 }
 
@@ -34,7 +45,14 @@ export interface LoomNode {
   /** center-x / top-y in flow coordinates (React Flow nodeOrigin [0.5, 0]) */
   x: number;
   y: number;
+  /** how far you have dragged it from where the layout would put it (its branch comes too) */
+  ox?: number;
+  oy?: number;
+  /** how far the layout has stepped it aside, on top of that, to keep it clear of other nodes */
+  nudge?: number;
   hidden: boolean;
+  /** what the model's text in this node was written under (none: nothing here was written by the model) */
+  settings?: NodeSettings;
 }
 
 export interface Tab {
@@ -43,6 +61,8 @@ export interface Tab {
   name: string;
   headId: string;
   color: number;
+  /** opened by a single click on a node: the next such click reuses this tab. Doing anything in it makes it stay */
+  preview?: boolean;
 }
 
 /** A chat window: a column beside the canvas holding a row of tabs, one of them showing. */
@@ -59,13 +79,6 @@ export interface Win {
 export const MAX_WINDOWS = 3;
 const WIN_W = 300;
 
-export const NODE_W = 236;
-export const NODE_H = 108;
-export const ROOT_W = 150; // the robot drawing is 494 x 317
-export const ROOT_H = 96;
-export const GAP_X = 44;
-export const GAP_Y = 84;
-
 /** Thread colours: the palette's lilac and palm leaf plus lighter relatives, each bleeding into another (poster outlines). */
 /** core: the highlight colour. dark: the message/selected-node background in the chat you're in;
  *  idle: the messages in the other open chats (dimmer). dark is a muted dark shade of core
@@ -75,7 +88,7 @@ export const THREAD_COLORS = [
   { name: 'lime', core: '#a8cd42', fringe: '#a8cd42', dark: '#2e390f', idle: '#27300d' },
   { name: 'ultra violet', core: '#595082', fringe: '#595082', dark: '#2d2848', idle: '#2f2c3f' },
 ];
-export const DEFAULT_COLOR = { name: 'plain', core: '#365436', fringe: '#365436', dark: 'var(--node)', idle: 'var(--node)' }; // dark green (emerald depths)
+export const DEFAULT_COLOR = { name: 'plain', core: themed('#365436', '#4b4b4b'), fringe: themed('#365436', '#4b4b4b'), dark: 'var(--node)', idle: 'var(--node)' }; // dark green (emerald depths)
 
 /** A chat colour as CSS values. Each is a CSS variable (--thread-N, --thread-N-dark) falling back to
  *  the palette value, so the colour tuner can restyle every chat live. `hex` is the raw fallback. */
@@ -103,18 +116,14 @@ export function resolvedColor(i: number | undefined): string {
   return v || c.hex;
 }
 
-const heightOf = (n: LoomNode) => (n.isRoot ? ROOT_H : NODE_H);
-const widthOf = (n: LoomNode) => (n.isRoot ? ROOT_W : NODE_W);
-
 let idSeq = 0;
 const uid = (p: string) => `${p}${Date.now().toString(36)}${(idSeq++).toString(36)}`;
 
-/** live generations, keyed `${nodeId}:${msgIndex}` */
+/** live generations, keyed `${nodeId}:${msgIndex}`, oldest first: the model writes one at a time, the rest wait their turn */
 const streams = new Map<string, StreamHandle>();
+/** the message each live generation writes into; a node split above it moves it (see splitNode) */
+const targets = new Map<string, { id: string; msg: number }>();
 const streamKey = (id: string, msg: number) => `${id}:${msg}`;
-
-type Nodes = Record<string, LoomNode>;
-type Kids = Record<string, string[]>;
 
 interface Snapshot {
   nodes: Nodes;
@@ -142,6 +151,8 @@ export interface LoomState {
   tabCounter: number;
   colorCounter: number;
   focusRequest: { tabId: string; n: number } | null;
+  /** the keys of the live generations, oldest first: the first is being written, the others wait */
+  streamOrder: string[];
   toast: { text: string; n: number } | null;
   past: Snapshot[];
   future: Snapshot[];
@@ -154,25 +165,31 @@ export interface LoomState {
   /** new leaf child of nodeId (cut at `at`, or after all of it) with a generated model reply */
   forkGenerate(nodeId: string, opts?: { at?: ForkAt; pos?: { x: number; y: number } }): string;
   forkMany(nodeId: string, count: number): void;
+  /** another take on a node: the model writes again from the point this node starts at */
+  addSibling(nodeId: string): void;
   /** new empty leaf child, opened in chat so you can type its first message */
   forkForWriting(nodeId: string, pos?: { x: number; y: number }): void;
-  forkAtToken(tabId: string, nodeId: string, msg: number, offset: number): void;
-  /** fork at a point and either let the model write ('generate') or leave it for you ('write') */
+  /** fork at a point and either let the model carry the text on from there ('generate') or leave it for you ('write') */
   forkAtPoint(tabId: string, nodeId: string, msg: number, offset: number, kind: 'generate' | 'write', count?: number): void;
-  sendMessage(tabId: string, text: string): void;
-  /** add an empty message of a role (a ‹u› / ‹as› token) at the end of a chat */
-  insertToken(tabId: string, role: Role): void;
-  /** let the model carry on the chat's last message from where it stops */
-  completeHere(tabId: string): void;
+  /** a node shown in the chat by a single click: in the one preview tab, which the next such click reuses */
+  previewNode(id: string): void;
+  /** a preview tab becomes a tab that stays */
+  keepTab(tabId: string): void;
+  /** Add what you typed to the end of a chat's text. `auto`: the model then carries the text on. */
+  sendMessage(tabId: string, text: string, auto?: boolean): void;
+  /** let the model carry the chat's text on from its end */
+  promptModel(tabId: string): void;
+  /** stop what the model is writing (or waiting to write) in a chat; the words so far stay */
+  stopGenerating(tabId: string): void;
   deleteSubtree(id: string): void;
   hideNode(id: string): void;
   showAllBelow(id: string): void;
-  moveNode(id: string, x: number, y: number): void;
-  /** move several nodes at once (one store update) */
-  moveNodes(pos: Record<string, { x: number; y: number }>): void;
+  /** drag nodes (and the branches below them) by dx, dy from where they were in `from` */
+  dragNodes(ids: string[], from: Nodes, dx: number, dy: number): void;
   /** delete / hide several nodes as one undo step */
   deleteNodes(ids: string[]): void;
   hideNodes(ids: string[]): void;
+  /** lay the whole tree out afresh, forgetting any dragging */
   tidy(): void;
   /** show a node in chat: its existing tab if it has one, else a new tab in the window you're in */
   openInChat(id: string, focusInput?: boolean): void;
@@ -206,15 +223,15 @@ export function pathTo(nodes: Nodes, id: string): LoomNode[] {
   return out.reverse();
 }
 
-/** One visible run of text in a conversation: (part of) one message of one node. */
+/** One visible stretch of a conversation's text: (part of) one run of one node. */
 export interface Piece {
   nodeId: string;
   msg: number;
-  role: Role;
   text: string;
-  /** true when this piece is the whole message (so an end-of-message fork can be shown after it) */
+  /** true when this piece is the whole run */
   whole: boolean;
   generating: boolean;
+  by: Writer;
 }
 
 /** The conversation you see when standing in `headId`. */
@@ -227,7 +244,7 @@ export function piecesFor(nodes: Nodes, headId: string): Piece[] {
     const upto = cut ? cut.msg : n.messages.length;
     for (let k = 0; k < Math.min(upto, n.messages.length); k++) {
       const m = n.messages[k];
-      out.push({ nodeId: n.id, msg: k, role: m.role, text: m.text, whole: true, generating: !!m.generating });
+      out.push({ nodeId: n.id, msg: k, text: m.text, whole: true, generating: !!m.generating, by: m.by });
     }
     if (cut && n.messages[cut.msg]) {
       const m = n.messages[cut.msg];
@@ -236,10 +253,10 @@ export function piecesFor(nodes: Nodes, headId: string): Piece[] {
         out.push({
           nodeId: n.id,
           msg: cut.msg,
-          role: m.role,
           text,
           whole: cut.offset >= m.text.length,
           generating: false,
+          by: m.by,
         });
     }
   }
@@ -284,6 +301,7 @@ export function threadColorMap(s: Pick<LoomState, 'nodes' | 'tabs' | 'windows' |
   return map;
 }
 
+/** The text you see when standing in `id`. */
 export function contextOf(nodes: Nodes, id: string): string {
   return piecesFor(nodes, id)
     .map((p) => p.text)
@@ -317,101 +335,19 @@ export function countHiddenChildren(nodes: Nodes, children: Kids, id: string): n
   return (children[id] ?? []).filter((c) => nodes[c]?.hidden).length;
 }
 
-function overlaps(nodes: Nodes, x: number, y: number) {
-  for (const n of Object.values(nodes)) {
-    if (n.hidden) continue;
-    const w = (widthOf(n) + NODE_W) / 2 + GAP_X / 2;
-    const h = Math.max(heightOf(n), NODE_H) + 12;
-    if (Math.abs(n.x - x) < w && Math.abs(n.y - y) < h) return true;
-  }
-  return false;
-}
-
-function placeChild(nodes: Nodes, children: Kids, parentId: string) {
-  const P = nodes[parentId];
-  const kids = (children[parentId] ?? []).map((k) => nodes[k]).filter((k) => k && !k.hidden);
-  let y = P.y + heightOf(P) + GAP_Y;
-  let x = P.x;
-  if (kids.length) {
-    const right = kids.reduce((a, b) => (b.x > a.x ? b : a));
-    x = right.x + NODE_W + GAP_X;
-    y = right.y;
-  }
-  let guard = 0;
-  while (overlaps(nodes, x, y) && guard++ < 200) x += NODE_W + GAP_X;
-  return { x, y };
-}
-
-function tidyPositions(nodes: Nodes, children: Kids, rootId: string): Nodes {
-  const slot = NODE_W + GAP_X;
-  const pos: Record<string, { x: number; y: number }> = {};
-  let cursor = 0;
-  // iterative post-order so long chains don't blow the stack
-  type Frame = { id: string; y: number; i: number; xs: number[] };
-  const stack: Frame[] = [{ id: rootId, y: 0, i: 0, xs: [] }];
-  while (stack.length) {
-    const f = stack[stack.length - 1];
-    const kids = (children[f.id] ?? []).filter((k) => !nodes[k].hidden);
-    if (f.i < kids.length) {
-      const k = kids[f.i++];
-      stack.push({ id: k, y: f.y + heightOf(nodes[f.id]) + GAP_Y, i: 0, xs: [] });
-      continue;
-    }
-    stack.pop();
-    const x = f.xs.length ? (f.xs[0] + f.xs[f.xs.length - 1]) / 2 : cursor++ * slot;
-    pos[f.id] = { x, y: f.y };
-    if (stack.length) stack[stack.length - 1].xs.push(x);
-  }
-  const dx = -pos[rootId].x;
-  const next: Nodes = { ...nodes };
-  for (const [id, p] of Object.entries(pos)) next[id] = { ...nodes[id], x: p.x + dx, y: p.y };
-  return next;
-}
-
 // ---------- seed ----------
 
-const LOREM =
-  'Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.';
-const LOREM3 = [LOREM, LOREM, LOREM].join(' ');
+/** which layout saved positions came from */
+const LAYOUT = 3; // 2: nodes were two boxes (300 x 150); 3: one box again (236 x 108)
 
+/** A fresh loom: the root and one empty chat, waiting for your first message. */
 function seed() {
-  const nodes: Nodes = {};
-  const children: Kids = {};
-  const add = (id: string, parentId: string | null, forkAt: ForkAt | null, messages: Message[]) => {
-    nodes[id] = { id, parentId, forkAt, messages, x: 0, y: 0, hidden: false, isRoot: parentId === null || undefined };
-    children[id] = [];
-    if (parentId) children[parentId].push(id);
-  };
-  const cut = LOREM3.indexOf('consectetur');
-  add('root', null, null, []);
-  add('a', 'root', null, [
-    { role: 'user', text: 'write me something about tide pools at night' },
-    { role: 'model', text: LOREM3 },
-    { role: 'user', text: 'keep going, but make it stranger' },
-    { role: 'model', text: LOREM3 },
-  ]);
-  // a fork part-way through the first model reply
-  add('b', 'a', { msg: 1, offset: cut }, [{ role: 'model', text: LOREM3.slice(cut) }]);
-  // a fork inside the first user message
-  add('c', 'a', { msg: 0, offset: 'write me something about '.length }, [
-    { role: 'user', text: 'the moon, in the voice of a crab' },
-    { role: 'model', text: LOREM3 },
-  ]);
-  add('d', 'root', null, [
-    { role: 'user', text: 'what does the moon want?' },
-    { role: 'model', text: LOREM3 },
-  ]);
-  const tabs: Tab[] = [
-    { id: 't1', name: '', headId: 'a', color: 0 },
-    { id: 't2', name: '', headId: 'b', color: 1 },
-    { id: 't3', name: '', headId: 'd', color: 2 },
-  ];
-  const windows: Win[] = [
-    { id: 'w1', tabIds: ['t1', 't3'], activeTabId: 't1', width: WIN_W, color: 0 },
-    { id: 'w2', tabIds: ['t2'], activeTabId: 't2', width: 280, color: 1 },
-  ];
+  const nodes: Nodes = { root: { id: 'root', parentId: null, forkAt: null, messages: [], x: 0, y: 0, hidden: false, isRoot: true } };
+  const children: Kids = { root: [] };
+  const tabs: Tab[] = [{ id: 't1', name: '', headId: 'root', color: 0 }];
+  const windows: Win[] = [{ id: 'w1', tabIds: ['t1'], activeTabId: 't1', width: WIN_W, color: 0 }];
   return {
-    nodes: tidyPositions(nodes, children, 'root'),
+    nodes: layoutTree(nodes, children, 'root'),
     children,
     rootId: 'root',
     tabs,
@@ -419,15 +355,57 @@ function seed() {
     activeWindowId: 'w1' as string | null,
     activeTabId: 't1' as string | null,
     sidebarFolded: false,
-    tabCounter: 3,
-    colorCounter: 3,
+    tabCounter: 1,
+    colorCounter: 1,
+    /** which layout the saved positions came from (missing: before branches were packed) */
+    layout: LAYOUT,
   };
 }
 
 // ---------- persistence ----------
 
-const SAVE_KEY = 'mindscapes-loom-v3';
-const OLD_SAVE_KEY = 'mindscapes-loom-v2';
+/**
+ * Saves from before the loom dropped speakers held each message as a user or assistant turn. Their
+ * text is kept as it was; the base model read a blank line where the speaker changed, so that blank
+ * line becomes part of the text, and forks cut after it move along with it. Who wrote each run
+ * (`by`) is kept, or read from the old speaker when a save does not say.
+ */
+type OldMessage = Message & { role?: 'user' | 'model' };
+function dropRoles(nodes: Nodes, children: Kids, rootId: string) {
+  const all = Object.values(nodes).flatMap((n) => n.messages as OldMessage[]);
+  if (!all.some((m) => m.role)) return;
+  // the old text and speakers, read before anything changes
+  const was = new Map(Object.values(nodes).map((n) => [n.id, (n.messages as OldMessage[]).map((m) => ({ role: m.role, text: m.text }))]));
+  const order = [rootId];
+  for (let i = 0; i < order.length; i++) order.push(...(children[order[i]] ?? []).filter((c) => nodes[c]));
+  for (const id of order) {
+    const n = nodes[id];
+    const old = was.get(id)!;
+    // what came just before this node's first message: the parent's message at the cut
+    let before: { role?: string; text: string } | undefined;
+    const P = n.parentId ? was.get(n.parentId) : undefined;
+    if (P && n.forkAt) {
+      const f = n.forkAt;
+      before = f.offset > 0 ? P[f.msg] && { ...P[f.msg], text: P[f.msg].text.slice(0, f.offset) } : P[f.msg - 1];
+    }
+    n.messages = (n.messages as OldMessage[]).map((m, k) => {
+      const prev = k > 0 ? old[k - 1] : before;
+      let sep = '';
+      if (m.role && prev?.role && prev.role !== m.role && m.text && prev.text) sep = /\n\n$/.test(prev.text) ? '' : /\n$/.test(prev.text) ? '\n' : '\n\n';
+      if (sep)
+        for (const c of children[id] ?? []) {
+          const f = nodes[c]?.forkAt;
+          if (f && f.msg === k && f.offset > 0) nodes[c].forkAt = { msg: k, offset: f.offset + sep.length };
+        }
+      const run: Message = { text: sep + m.text, by: m.by ?? (m.role === 'user' ? 'you' : 'model') };
+      if (m.generating) run.generating = true;
+      return run;
+    });
+  }
+}
+
+export const SAVE_KEY = 'mindscapes-loom-api-v1'; // its own: this fork shares a site with the loom
+const OLD_SAVE_KEY = 'mindscapes-loom-api-v0'; // never written: the loom's old saves are not ours to read
 type Saved = ReturnType<typeof seed>;
 
 function load(): Saved | null {
@@ -449,8 +427,16 @@ function load(): Saved | null {
       const activeWindowId = windows.find((w) => w.tabIds.includes(o.activeTabId ?? ''))?.id ?? windows[0]?.id ?? null;
       s = { ...o, tabs, windows, activeWindowId };
     }
-    for (const n of Object.values(s.nodes)) for (const m of n.messages) m.generating = false;
-    return s;
+    dropRoles(s.nodes, s.children, s.rootId);
+    for (const n of Object.values(s.nodes)) {
+      // a reply the model had not begun when the page closed (it can take minutes to load) would
+      // come back as an empty run of the model's: drop it
+      n.messages = n.messages.filter((m) => !(m.generating && !m.text));
+      for (const m of n.messages) m.generating = false;
+    }
+    // positions saved under an older layout (or none): lay the tree out once, then keep what you drag
+    if (s.layout !== LAYOUT) s.nodes = layoutTree(s.nodes, s.children, s.rootId);
+    return { ...s, layout: LAYOUT };
   } catch {
     return null;
   }
@@ -497,6 +483,12 @@ function settleWindows(tabs: Tab[], windows: Win[], activeWindowId: string | nul
 export const useLoom = create<LoomState>()((set, get) => {
   const bump = () => get().structure + 1;
 
+  const dropStream = (key: string) => {
+    streams.delete(key);
+    targets.delete(key);
+  };
+  const syncOrder = () => set({ streamOrder: [...streams.keys()] });
+
   const snap = (): Snapshot => {
     const s = get();
     return { nodes: s.nodes, children: s.children, tabs: s.tabs, windows: s.windows, activeWindowId: s.activeWindowId };
@@ -514,7 +506,7 @@ export const useLoom = create<LoomState>()((set, get) => {
         messages: n.messages.map((m, i) => {
           if (!m.generating) return m;
           const live = now?.messages[i];
-          if (live && live.role === m.role) return live;
+          if (live && live.by === m.by) return live;
           return { ...m, generating: streams.has(streamKey(id, i)) };
         }),
       };
@@ -523,12 +515,14 @@ export const useLoom = create<LoomState>()((set, get) => {
       const [id, i] = key.split(':');
       if (!nodes[id]?.messages[Number(i)]) {
         h.cancel();
-        streams.delete(key);
+        dropStream(key);
       }
     }
+    syncOrder();
     // the snapshot's tabs and windows, keeping any renames made since
     const now = new Map(get().tabs.map((t) => [t.id, t]));
     const tabs = sn.tabs.map((t) => ({ ...t, name: now.get(t.id)?.name ?? t.name, headId: nodes[t.headId] ? t.headId : get().rootId }));
+    glide(get().nodes, nodes);
     set({ nodes, children: sn.children, ...settleWindows(tabs, sn.windows, sn.activeWindowId), structure: bump() });
   };
 
@@ -542,38 +536,71 @@ export const useLoom = create<LoomState>()((set, get) => {
       return { nodes: { ...s.nodes, [id]: { ...n, messages } } };
     });
 
-  /** Stream a model message into nodes[id].messages[msg]. */
-  const startStream = (id: string, msg: number) => {
-    const pieces = piecesFor(get().nodes, id);
-    const own = get().nodes[id]?.messages[msg];
-    // carrying on text already in this message: a space unless it already ends in one
-    const prev = own && own.text ? { role: own.role, text: own.text } : pieces[pieces.length - 2]; // else the piece before the (empty) message
-    const leadingSpace = !!prev && (own?.text ? true : prev.role === 'model') && prev.text.length > 0 && !/\s$/.test(prev.text);
-    const key = streamKey(id, msg);
-    const h = streamCompletion(
-      contextOf(get().nodes, id),
-      (chunk) => patchMessage(id, msg, (m) => (m.generating ? { ...m, text: m.text + chunk } : m)),
-      () => {
-        streams.delete(key);
-        patchMessage(id, msg, (m) => ({ ...m, generating: false }));
-      },
-      { leadingSpace },
-    );
-    streams.set(key, h);
+  /** A generation is over (finished, failed or stopped). A message that never got a word is taken back: no message is empty. */
+  const endStream = (at: { id: string; msg: number }) => {
+    dropStream(streamKey(at.id, at.msg));
+    const node = get().nodes[at.id];
+    const m = node?.messages[at.msg];
+    if (node && m && !m.text && at.msg === node.messages.length - 1)
+      set((st) => ({ nodes: { ...st.nodes, [at.id]: { ...node, messages: node.messages.slice(0, -1) } }, structure: st.structure + 1 }));
+    else patchMessage(at.id, at.msg, (x) => ({ ...x, generating: false }));
+    syncOrder();
   };
 
-  const addChild = (parentId: string, forkAt: ForkAt | null, messages: Message[], pos?: { x: number; y: number }) => {
+  /** Stream the model's words into nodes[id].messages[msg]. What it reads is fixed now, also when it has to wait its turn. */
+  const startStream = (id: string, msg: number) => {
+    const at = { id, msg };
+    const settings = settingsNow();
+    // the node remembers what its text is written under
+    set((st) => (st.nodes[id] ? { nodes: { ...st.nodes, [id]: { ...st.nodes[id], settings } } } : {}));
+    const h = streamCompletion(
+      piecesFor(get().nodes, id),
+      (chunk) => patchMessage(at.id, at.msg, (m) => (m.generating ? { ...m, text: m.text + chunk } : m)),
+      () => endStream(at),
+      {
+        ...optsOf(settings),
+        node: id,
+        onError: (message) => get().showToast(message),
+        onUnknownTrait: (midStream) => {
+          void handleUnknownTrait(midStream);
+        },
+      },
+    );
+    streams.set(streamKey(id, msg), h);
+    targets.set(streamKey(id, msg), at);
+    syncOrder();
+  };
+
+  /** the node's text was written under settings that are not the ones in use now */
+  const otherSettings = (n: LoomNode) => !!n.settings && !sameSettings(n.settings, settingsNow());
+
+  /** Lay the tree out around `anchor` (which stays put) and slide everything else into place. */
+  const arrange = (nodes: Nodes, children: Kids, anchor: string, fresh: string[] = []): Nodes => {
+    const s = get();
+    const next = layoutTree(nodes, children, s.rootId, anchor, fresh);
+    glide(s.nodes, next);
+    return next;
+  };
+
+  /**
+   * Add a child and make room for it. `pos` is where it was dropped, if it was: that picks its
+   * place among its siblings, and if it's well away from there it stays where it was dropped.
+   */
+  const addChild = (parentId: string, forkAt: ForkAt | null, messages: Message[], pos?: { x: number; y: number }, anchor = parentId) => {
     const s = get();
     const id = uid('n');
-    const p = pos ? { ...pos } : placeChild(s.nodes, s.children, parentId);
-    // a node dropped onto another one is nudged sideways until it is clear
-    let guard = 0;
-    while (pos && overlaps(s.nodes, p.x, p.y) && guard++ < 200) p.x += NODE_W / 2 + GAP_X / 2;
-    set({
-      nodes: { ...s.nodes, [id]: { id, parentId, forkAt, messages, x: p.x, y: p.y, hidden: false } },
-      children: { ...s.children, [parentId]: [...(s.children[parentId] ?? []), id], [id]: [] },
-      structure: bump(),
-    });
+    const sibs = s.children[parentId] ?? [];
+    const right = pos ? sibs.findIndex((k) => !s.nodes[k].hidden && s.nodes[k].x > pos.x) : -1;
+    const i = right < 0 ? sibs.length : right;
+    const children = { ...s.children, [parentId]: [...sibs.slice(0, i), id, ...sibs.slice(i)], [id]: [] };
+    let node: LoomNode = { id, parentId, forkAt, messages, x: 0, y: 0, hidden: false };
+    if (pos) {
+      const slot = layoutTree({ ...s.nodes, [id]: node }, children, s.rootId, anchor, [id])[id];
+      const ox = pos.x - slot.x;
+      const oy = pos.y - slot.y;
+      if (Math.abs(ox) > NODE_W || Math.abs(oy) > NODE_H) node = { ...node, ox, oy };
+    }
+    set({ nodes: arrange({ ...s.nodes, [id]: node }, children, anchor, [id]), children, structure: bump() });
     return id;
   };
 
@@ -581,6 +608,7 @@ export const useLoom = create<LoomState>()((set, get) => {
    * Split node `id` at (msg, offset). The node keeps everything before that point; a new child
    * takes the rest (and the children forked from the rest). Children forked exactly at the
    * split point stay on the node, now cut at its end. Chats on the node move to the new child.
+   * The new child starts out on top of the node; adding the fork that follows lays them both out.
    */
   const splitNode = (id: string, msg: number, offset: number): string => {
     const s = get();
@@ -590,9 +618,7 @@ export const useLoom = create<LoomState>()((set, get) => {
     const partial = offset < m.text.length; // does the suffix start part-way through message `msg`?
     const after: Message[] = [...(partial ? [{ ...m, text: m.text.slice(offset) }] : []), ...N.messages.slice(msg + 1)];
     const sufId = uid('n');
-    const shift = NODE_H + GAP_Y;
     const nodes: Nodes = { ...s.nodes };
-    for (const d of descendants(s.children, id)) nodes[d] = { ...nodes[d], y: nodes[d].y + shift };
     nodes[id] = { ...N, messages: before };
     const prefixEnd = endOf(nodes[id]);
     const keep: string[] = [];
@@ -615,13 +641,32 @@ export const useLoom = create<LoomState>()((set, get) => {
         nodes[c] = { ...nodes[c], parentId: sufId, forkAt: fm };
       }
     }
-    nodes[sufId] = { id: sufId, parentId: id, forkAt: prefixEnd, messages: after, x: N.x, y: N.y + shift, hidden: false };
+    nodes[sufId] = { id: sufId, parentId: id, forkAt: prefixEnd, messages: after, x: N.x, y: N.y, hidden: false, settings: N.settings };
     const children = { ...s.children, [id]: [sufId, ...keep], [sufId]: move };
     // a chat standing on the whole node keeps seeing the whole text
     const tabs = s.tabs.map((t) => (t.headId === id ? { ...t, headId: sufId } : t));
-    set({ nodes, children, tabs, structure: s.structure + 1 });
+    // a message still being written in the part that moved keeps getting its words
+    const live = [...streams].map(([key, h]) => {
+      const at = targets.get(key)!;
+      if (at.id === id && (at.msg > msg || (at.msg === msg && partial))) {
+        at.id = sufId;
+        at.msg -= msg + (partial ? 0 : 1);
+      }
+      return [streamKey(at.id, at.msg), h, at] as const;
+    });
+    streams.clear();
+    targets.clear();
+    for (const [key, h, at] of live) {
+      streams.set(key, h);
+      targets.set(key, at);
+    }
+    set({ nodes, children, tabs, structure: s.structure + 1, streamOrder: [...streams.keys()] });
     return sufId;
   };
+
+  /** the node to keep still when several go at once: the parent of the first one whose parent stays */
+  const stayPut = (s: LoomState, going: string[], left: Nodes): string =>
+    going.map((id) => s.nodes[id].parentId!).find((p) => pathTo(left, p)[0]?.id === s.rootId && pathTo(left, p).every((n) => !n.hidden)) ?? s.rootId;
 
   /** focus a tab: it shows in its window, and that window becomes the one you're in */
   const focusTab = (tabId: string) =>
@@ -679,6 +724,7 @@ export const useLoom = create<LoomState>()((set, get) => {
   return {
     ...initial,
     structure: 0,
+    streamOrder: [],
     focusRequest: null,
     toast: null,
     past: [],
@@ -711,14 +757,22 @@ export const useLoom = create<LoomState>()((set, get) => {
       if (!N) return '';
       get().commit();
       if (N.isRoot) {
-        // the model never speaks first: a branch off the root starts as your (empty) message
+        // the root holds no text: a branch off it starts empty, for you to write
         const id = addChild(nodeId, null, [], opts.pos);
         get().openInChat(id, true);
         return id;
       }
-      const id = addChild(nodeId, opts.at ?? endOf(N), [{ role: 'model', text: '', generating: true }], opts.pos);
+      const id = addChild(nodeId, opts.at ?? endOf(N), [{ text: '', generating: true, by: 'model' }], opts.pos);
       startStream(id, 0);
       return id;
+    },
+
+    addSibling(nodeId) {
+      const N = get().nodes[nodeId];
+      if (!N || N.isRoot || !N.parentId || !N.messages.length) return;
+      get().commit();
+      const id = addChild(N.parentId, N.forkAt, [{ text: '', generating: true, by: 'model' }], undefined, nodeId);
+      startStream(id, 0);
     },
 
     forkMany(nodeId, count) {
@@ -734,18 +788,12 @@ export const useLoom = create<LoomState>()((set, get) => {
       get().openInChat(id, true);
     },
 
-    forkAtToken(tabId, nodeId, msg, offset) {
-      const m = get().nodes[nodeId]?.messages[msg];
-      if (!m) return;
-      // model text: the model writes on from here. user text: keep the words before, you write the rest.
-      get().forkAtPoint(tabId, nodeId, msg, offset, m.role === 'model' ? 'generate' : 'write');
-    },
-
     forkAtPoint(tabId, nodeId, msg, offset, kind, count = 1) {
+      get().keepTab(tabId);
       const N = get().nodes[nodeId];
       if (!N?.messages[msg]) return;
-      if (N.messages.some((m) => m.generating)) {
-        get().showToast('Wait for this node to finish writing before forking inside it');
+      if (N.messages[msg].generating) {
+        get().showToast('Wait for the model to finish here (or stop it) before forking after it');
         return;
       }
       get().commit();
@@ -754,90 +802,94 @@ export const useLoom = create<LoomState>()((set, get) => {
       const len = N.messages[msg].text.length;
       const atEnd = msg === N.messages.length - 1 && offset >= len;
       if (msg === 0 && offset <= 0 && N.parentId) {
-        // forking at the node's first token: a sibling, cut from the parent where this node is
+        // forking at the node's first word: a sibling, cut from the parent where this node is
         parent = N.parentId;
         at = N.forkAt;
       } else if (atEnd) {
         at = endOf(N);
       } else {
-        // forking inside the node: split it, so the text before the token becomes the parent
+        // forking inside the node: split it, so the text before the word becomes the parent
         // and the old continuation and the new fork are its two children
         splitNode(nodeId, msg, offset);
         at = endOf(get().nodes[nodeId]);
       }
-      // the model never speaks first: a fork straight off the root is always yours to write
-      if (get().nodes[parent]?.isRoot) kind = 'write';
       let id = '';
       for (let i = 0; i < (kind === 'generate' ? count : 1); i++) {
         id =
           kind === 'generate'
-            ? addChild(parent, at, [{ role: 'model', text: '', generating: true }])
-            : addChild(parent, at, []);
+            ? addChild(parent, at, [{ text: '', generating: true, by: 'model' }], undefined, nodeId)
+            : addChild(parent, at, [], undefined, nodeId);
         if (kind === 'generate') startStream(id, 0);
       }
       setHead(tabId, id);
       if (kind === 'write') set({ focusRequest: { tabId, n: Date.now() } });
     },
 
-    sendMessage(tabId, text) {
+    sendMessage(tabId, text, auto = true) {
       const s = get();
       const tab = s.tabs.find((t) => t.id === tabId);
-      const body = text.trim();
-      if (!tab || !body) return;
+      const typed = text.replace(/\s+$/, '');
+      if (!tab || !typed.trim()) return;
       const head = s.nodes[tab.headId] ?? s.nodes[s.rootId];
+      if (head.messages.some((m) => m.generating)) return;
       s.commit();
+      const reply: Message[] = auto ? [{ text: '', generating: true, by: 'model' }] : [];
+      let id = head.id;
+      get().keepTab(tabId);
       if (head.isRoot) {
-        // the root holds no text: the first message starts a new node under it
-        const id = addChild(head.id, null, [
-          { role: 'user', text: body },
-          { role: 'model', text: '', generating: true },
-        ]);
-        setHead(tabId, id);
-        startStream(id, 1);
-        return;
+        // the root holds no text: the first words start a new node under it
+        id = addChild(head.id, null, [{ text: typed.replace(/^\s+/, ''), by: 'you' }, ...reply]);
+      } else {
+        // (an empty run at the end, left by an older version, is dropped)
+        const tail = head.messages[head.messages.length - 1];
+        const base = tail && !tail.text ? head.messages.slice(0, -1) : head.messages;
+        const last = base[base.length - 1];
+        // what you type carries the text on: a space between two words, unless you start with your own
+        const before = contextOf(s.nodes, head.id);
+        const body = before && !/\s$/.test(before) && !/^\s/.test(typed) ? ` ${typed}` : typed;
+        // your words straight after your own join that run; after the model's they are a run of their own
+        const written: Message[] = last?.by === 'you' ? [...base.slice(0, -1), { ...last, text: last.text + body }] : [...base, { text: body, by: 'you' }];
+        // a node holds text written under one set of settings: under other ones the model's part starts a new node
+        const apart = auto && otherSettings(head);
+        set((st) => ({ nodes: { ...st.nodes, [head.id]: { ...head, messages: apart ? written : [...written, ...reply] } }, structure: st.structure + 1 }));
+        if (apart) id = addChild(head.id, endOf(get().nodes[head.id]), reply);
       }
-      // an open token (an empty message you inserted) takes what you typed, in its role;
-      // the model only replies on its own after a user message
-      const last = head.messages[head.messages.length - 1];
-      const open = !!last && !last.text && !last.generating;
-      const written: Message[] = open ? [...head.messages.slice(0, -1), { ...last, text: body }] : [...head.messages, { role: 'user', text: body }];
-      const role = open ? last.role : 'user';
-      const messages: Message[] = role === 'user' ? [...written, { role: 'model', text: '', generating: true }] : written;
-      set((st) => ({ nodes: { ...st.nodes, [head.id]: { ...head, messages } }, structure: st.structure + 1 }));
-      setHead(tabId, head.id);
-      if (role === 'user') startStream(head.id, messages.length - 1);
+      setHead(tabId, id);
+      if (auto) startStream(id, get().nodes[id].messages.length - 1);
     },
 
-    insertToken(tabId, role) {
+    promptModel(tabId) {
       const s = get();
       const tab = s.tabs.find((t) => t.id === tabId);
       if (!tab) return;
       const head = s.nodes[tab.headId] ?? s.nodes[s.rootId];
       if (head.messages.some((m) => m.generating)) return;
       s.commit();
-      if (head.isRoot) {
-        const id = addChild(head.id, null, [{ role, text: '' }]);
+      get().keepTab(tabId);
+      const fresh: Message = { text: '', generating: true, by: 'model' };
+      if (head.isRoot || otherSettings(head)) {
+        // (text written under other settings than the node's: a new node)
+        const id = addChild(head.id, head.isRoot ? null : endOf(head), [fresh]);
         setHead(tabId, id);
-      } else {
-        const last = head.messages[head.messages.length - 1];
-        // an empty token straight after another just swaps it, rather than stacking empty messages
-        const base = last && !last.text ? head.messages.slice(0, -1) : head.messages;
-        set((st) => ({ nodes: { ...st.nodes, [head.id]: { ...head, messages: [...base, { role, text: '' }] } }, structure: st.structure + 1 }));
-        setHead(tabId, head.id);
+        startStream(id, 0);
+        return;
       }
-      set({ focusRequest: { tabId, n: Date.now() } });
+      // the model carries its own last run on; after your words it starts a run of its own
+      const i = head.messages.length - 1;
+      const messages: Message[] = i >= 0 && head.messages[i].by === 'model' ? head.messages.map((m, k) => (k === i ? { ...m, generating: true } : m)) : [...head.messages, fresh];
+      set((st) => ({ nodes: { ...st.nodes, [head.id]: { ...head, messages } }, structure: st.structure + 1 }));
+      startStream(head.id, messages.length - 1);
     },
 
-    completeHere(tabId) {
+    stopGenerating(tabId) {
       const s = get();
       const tab = s.tabs.find((t) => t.id === tabId);
-      const head = tab ? s.nodes[tab.headId] : undefined;
-      if (!tab || !head || head.isRoot || !head.messages.length || head.messages.some((m) => m.generating)) return;
-      s.commit();
-      const i = head.messages.length - 1;
-      const messages = head.messages.map((m, k) => (k === i ? { ...m, generating: true } : m));
-      set((st) => ({ nodes: { ...st.nodes, [head.id]: { ...head, messages } }, structure: st.structure + 1 }));
-      startStream(head.id, i);
+      if (!tab) return;
+      for (const p of piecesFor(s.nodes, tab.headId)) {
+        if (!p.generating) continue;
+        streams.get(streamKey(p.nodeId, p.msg))?.cancel();
+        endStream({ id: p.nodeId, msg: p.msg });
+      }
     },
 
     deleteSubtree(id) {
@@ -854,12 +906,13 @@ export const useLoom = create<LoomState>()((set, get) => {
       for (const [key, h] of streams) {
         if (gone.has(key.split(':')[0])) {
           h.cancel();
-          streams.delete(key);
+          dropStream(key);
         }
       }
+      syncOrder();
       // chats that were on a deleted node close with it
       const tabs = s.tabs.filter((t) => !gone.has(t.headId));
-      set({ nodes, children, ...settleWindows(tabs, s.windows, s.activeWindowId), structure: bump() });
+      set({ nodes: arrange(nodes, children, N.parentId), children, ...settleWindows(tabs, s.windows, s.activeWindowId), structure: bump() });
     },
 
     hideNode(id) {
@@ -867,28 +920,25 @@ export const useLoom = create<LoomState>()((set, get) => {
       const N = s.nodes[id];
       if (!N || !N.parentId) return;
       s.commit();
-      set({ nodes: { ...s.nodes, [id]: { ...N, hidden: true } }, structure: bump() });
+      set({ nodes: arrange({ ...s.nodes, [id]: { ...N, hidden: true } }, s.children, N.parentId), structure: bump() });
     },
 
     showAllBelow(id) {
       const s = get();
       s.commit();
       const nodes = { ...s.nodes };
-      for (const d of descendants(s.children, id)) if (nodes[d].hidden) nodes[d] = { ...nodes[d], hidden: false };
-      set({ nodes, structure: bump() });
+      const back = descendants(s.children, id);
+      for (const d of back) if (nodes[d].hidden) nodes[d] = { ...nodes[d], hidden: false };
+      set({ nodes: arrange(nodes, s.children, id, back), structure: bump() });
     },
 
-    moveNode(id, x, y) {
-      const s = get();
-      const N = s.nodes[id];
-      if (!N) return;
-      set({ nodes: { ...s.nodes, [id]: { ...N, x, y } }, structure: bump() });
-    },
-
-    moveNodes(pos) {
+    dragNodes(ids, from, dx, dy) {
+      stopGlide();
       set((s) => {
         const nodes = { ...s.nodes };
-        for (const [id, p] of Object.entries(pos)) if (nodes[id]) nodes[id] = { ...nodes[id], x: p.x, y: p.y };
+        const { tops, all } = dragGroup(from, s.children, s.rootId, ids);
+        for (const id of all) if (nodes[id]) nodes[id] = { ...nodes[id], x: from[id].x + dx, y: from[id].y + dy };
+        for (const id of tops) if (nodes[id]) nodes[id] = { ...nodes[id], ox: (from[id].ox ?? 0) + (from[id].nudge ?? 0) + dx, oy: (from[id].oy ?? 0) + dy, nudge: 0 };
         return { nodes, structure: s.structure + 1 };
       });
     },
@@ -910,11 +960,13 @@ export const useLoom = create<LoomState>()((set, get) => {
       for (const [key, h] of streams) {
         if (gone.has(key.split(':')[0])) {
           h.cancel();
-          streams.delete(key);
+          dropStream(key);
         }
       }
+      syncOrder();
       const tabs = s.tabs.filter((t) => !gone.has(t.headId));
-      set({ nodes, children, ...settleWindows(tabs, s.windows, s.activeWindowId), structure: bump() });
+      const anchor = stayPut(s, roots, nodes);
+      set({ nodes: arrange(nodes, children, anchor), children, ...settleWindows(tabs, s.windows, s.activeWindowId), structure: bump() });
     },
 
     hideNodes(ids) {
@@ -924,13 +976,14 @@ export const useLoom = create<LoomState>()((set, get) => {
       s.commit();
       const nodes = { ...s.nodes };
       for (const id of hide) nodes[id] = { ...nodes[id], hidden: true };
-      set({ nodes, structure: bump() });
+      set({ nodes: arrange(nodes, s.children, stayPut(s, hide, nodes)), structure: bump() });
     },
 
     tidy() {
       const s = get();
       s.commit();
-      set({ nodes: tidyPositions(s.nodes, s.children, s.rootId), structure: bump() });
+      const head = s.tabs.find((t) => t.id === s.activeTabId)?.headId ?? s.rootId;
+      set({ nodes: arrange(clearOffsets(s.nodes), s.children, head), structure: bump() });
     },
 
     openInChat(id, focusInput) {
@@ -947,10 +1000,35 @@ export const useLoom = create<LoomState>()((set, get) => {
       if (focusInput) set({ focusRequest: { tabId, n: Date.now() } });
     },
 
+    previewNode(id) {
+      const s = get();
+      if (!s.nodes[id] || s.nodes[id].isRoot) return;
+      const existing = s.tabs.find((t) => t.headId === id);
+      if (existing) {
+        focusTab(existing.id);
+        set({ sidebarFolded: false });
+        return;
+      }
+      const preview = s.tabs.find((t) => t.preview);
+      if (preview) {
+        setHead(preview.id, id);
+        set((st) => ({ tabs: st.tabs.map((t) => (t.id === preview.id ? { ...t, name: '' } : t)), sidebarFolded: false }));
+        focusTab(preview.id);
+        return;
+      }
+      const tabId = addTab(id);
+      set((st) => ({ tabs: st.tabs.map((t) => (t.id === tabId ? { ...t, preview: true } : t)) }));
+    },
+
+    keepTab(tabId) {
+      if (get().tabs.some((t) => t.id === tabId && t.preview)) set((st) => ({ tabs: st.tabs.map((t) => (t.id === tabId ? { ...t, preview: false } : t)) }));
+    },
+
     openNodeIn(id, where) {
       const s = get();
       if (!s.nodes[id]) return;
       const existing = s.tabs.find((t) => t.headId === id);
+      if (existing?.preview) get().keepTab(existing.id);
       if (!existing) {
         addTab(id, where);
         return;
@@ -1062,12 +1140,14 @@ export const useLoom = create<LoomState>()((set, get) => {
     reset() {
       for (const h of streams.values()) h.cancel();
       streams.clear();
+      targets.clear();
       try {
         localStorage.removeItem(SAVE_KEY);
       } catch {
         /* storage unavailable */
       }
-      set({ ...seed(), past: [], future: [], structure: get().structure + 1 });
+      stopGlide();
+      set({ ...seed(), past: [], future: [], streamOrder: [], structure: get().structure + 1 });
     },
   };
 });
@@ -1079,21 +1159,25 @@ useLoom.subscribe((s) => {
   saveTimer = window.setTimeout(() => {
     try {
       const { nodes, children, rootId, tabs, windows, activeWindowId, activeTabId, sidebarFolded, tabCounter, colorCounter } = s;
-      localStorage.setItem(
-        SAVE_KEY,
-        JSON.stringify({ nodes, children, rootId, tabs, windows, activeWindowId, activeTabId, sidebarFolded, tabCounter, colorCounter }),
-      );
+      const blob = JSON.stringify({ nodes, children, rootId, tabs, windows, activeWindowId, activeTabId, sidebarFolded, tabCounter, colorCounter, layout: LAYOUT });
+      localStorage.setItem(SAVE_KEY, blob);
+      // and to the server, a moment after the last change (not while a reply is still being written)
+      if (!Object.values(nodes).some((n) => n.messages.some((m) => m.generating))) treeChanged(blob);
     } catch {
       /* storage unavailable */
     }
   }, 500);
 });
 
+setSay((text) => useLoom.getState().showToast(text));
+
 // ---------- small UI store (transient, high-frequency) ----------
 
 interface UiState {
   /** x/y: the cursor position (viewport) the menu or tooltip opens next to */
   menu: { nodeId: string; x: number; y: number } | null;
+  /** the little menu of what a node's text was written under */
+  settingsMenu: { nodeId: string; x: number; y: number } | null;
   hover: { nodeId: string; x: number; y: number } | null;
   forkDrag: { fromId: string; x: number; y: number } | null;
   /** canvas tool: the arrow selects and moves nodes, the hand only pans */
@@ -1118,6 +1202,7 @@ interface UiState {
 
 export const useUi = create<UiState>()((set) => ({
   menu: null,
+  settingsMenu: null,
   hover: null,
   forkDrag: null,
   tabDrag: null,
@@ -1129,26 +1214,8 @@ export const useUi = create<UiState>()((set) => ({
   set: (p) => set(p),
 }));
 
-export function exportMarkdown(nodes: Nodes, id: string): string {
-  const out: string[] = [];
-  let role: Role | null = null;
-  let buf = '';
-  const flush = () => {
-    if (role) out.push(`### ${role}\n\n${buf.trim()}\n`);
-  };
-  for (const p of piecesFor(nodes, id)) {
-    if (p.role !== role) {
-      flush();
-      role = p.role;
-      buf = '';
-    }
-    buf += p.text;
-  }
-  flush();
-  return out.join('\n');
-}
-
-// with ?debug in the URL, expose the UI store for automated checks
+// with ?debug in the URL, expose the stores for automated checks
 if (typeof window !== 'undefined' && window.location.search.includes('debug')) {
   (window as unknown as { __loomUi: typeof useUi }).__loomUi = useUi;
+  (window as unknown as { __loom: typeof useLoom }).__loom = useLoom;
 }

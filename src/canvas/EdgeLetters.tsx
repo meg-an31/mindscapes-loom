@@ -1,6 +1,8 @@
+import { themed } from '../theme';
 import { useEffect, useRef } from 'react';
 import { useStoreApi } from '@xyflow/react';
 import { NODE_H, ROOT_H, resolvedColor, threadColorMap, useLoom, useUi, type LoomNode } from '../store';
+import { drawnAt, useGlide } from './glide';
 
 /*
  * The connectors between nodes, drawn as scattered trails of letters instead of lines.
@@ -19,7 +21,7 @@ const BASE = 7; // letter size in world units
 const STEP = 5.2; // average distance between letters along the curve
 const FONT_PX = 48; // glyphs are drawn at this size and scaled, so the font is set once
 const FONT = `${FONT_PX}px "Computer Modern Serif", Georgia, serif`;
-const PLAIN = '#556557'; // muted dark green for connectors not on an open thread
+const PLAIN = themed('#556557', '#606060'); // muted dark green for connectors not on an open thread
 
 interface Link {
   seed: number;
@@ -73,15 +75,17 @@ function buildLinks(): Link[] {
     if (!n.parentId || !visible(n)) continue;
     const P = s.nodes[n.parentId];
     const c = colors.get(n.id);
+    const from = drawnAt(P);
+    const to = drawnAt(n);
     out.push({
       seed: hashStr(n.id),
       childId: n.id,
-      sx: P.x,
+      sx: from.x,
       // start inside the parent and end inside the child: the nodes cover the ends,
       // so the trail reads as running into and out of them
-      sy: P.y + (P.isRoot ? ROOT_H * 0.8 : NODE_H / 2),
-      tx: n.x,
-      ty: n.y + NODE_H / 2,
+      sy: from.y + (P.isRoot ? ROOT_H * 0.8 : NODE_H / 2),
+      tx: to.x,
+      ty: to.y + NODE_H / 2,
       color: c === undefined ? getComputedStyle(document.documentElement).getPropertyValue('--connector').trim() || PLAIN : resolvedColor(c),
     });
   }
@@ -293,6 +297,10 @@ export function EdgeLetters() {
       useLoom.subscribe((s, prev) => {
         if (s.structure !== prev.structure || s.activeTabId !== prev.activeTabId) links = buildLinks();
         if (s.nodes !== prev.nodes || s.structure !== prev.structure || s.activeTabId !== prev.activeTabId) schedule();
+      }),
+      useGlide.subscribe(() => {
+        links = buildLinks();
+        schedule();
       }),
       useUi.subscribe((s, prev) => s.forkDrag !== prev.forkDrag && schedule()),
     ];

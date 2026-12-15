@@ -1,3 +1,6 @@
 node_modules
 dist
 dist-single
+
+# local settings and keys: never committed
+.env*.local

@@ -1,6 +1,7 @@
 import { useRef } from 'react';
 import { useReactFlow } from '@xyflow/react';
-import { useLoom, useUi } from '../store';
+import { useLoom, useUi, type LoomNode } from '../store';
+import { drawnAt } from './glide';
 
 const DRAG_THRESHOLD = 6;
 const DOUBLE_CLICK_MS = 300;
@@ -13,7 +14,7 @@ type Mode = 'fork-pending' | 'move-pending' | 'fork' | 'move';
  *  - click                       -> select it (mouse); on touch, select and open the node menu
  *  - shift / ctrl / cmd + click  -> add it to or remove it from the selection
  *  - double click                -> open in chat
- *  - drag                        -> move it (and every other selected node with it)
+ *  - drag                        -> move it and the branch below it (and every other selected node with it)
  *  - shift + drag                -> fork: drag out a ghost child, drop it to write the next message there
  */
 export function useNodeGestures(id: string) {
@@ -24,8 +25,8 @@ export function useNodeGestures(id: string) {
     mode: Mode;
     ox: number;
     oy: number;
-    /** where every node being moved started (the whole selection, if this node is in it) */
-    group?: Record<string, { x: number; y: number }>;
+    /** what is being moved (the whole selection, if this node is in it) and where everything started */
+    group?: { ids: string[]; from: Record<string, LoomNode> };
     touch: boolean;
   } | null>(null);
   const clickTimer = useRef<number>();
@@ -40,7 +41,7 @@ export function useNodeGestures(id: string) {
     e.stopPropagation();
     e.currentTarget.setPointerCapture(e.pointerId);
     window.clearTimeout(hoverTimer.current);
-    const n = useLoom.getState().nodes[id];
+    const n = drawnAt(useLoom.getState().nodes[id]);
     const p = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
     st.current = {
       sx: e.clientX,
@@ -66,7 +67,7 @@ export function useNodeGestures(id: string) {
         const sel = ui().selection;
         const ids = sel.includes(id) && sel.length > 1 ? sel : [id];
         const nodes = useLoom.getState().nodes;
-        s.group = Object.fromEntries(ids.filter((k) => nodes[k] && !nodes[k].isRoot || k === id).map((k) => [k, { x: nodes[k].x, y: nodes[k].y }]));
+        s.group = { ids: ids.filter((k) => (nodes[k] && !nodes[k].isRoot) || k === id), from: nodes };
       }
       s.mode = s.mode === 'fork-pending' ? 'fork' : 'move';
     }
@@ -74,10 +75,10 @@ export function useNodeGestures(id: string) {
     const p = rf.screenToFlowPosition({ x: e.clientX, y: e.clientY });
     if (s.mode === 'fork') ui().set({ forkDrag: { fromId: id, x: p.x, y: p.y } });
     else if (s.group) {
-      const here = s.group[id];
+      const here = s.group.from[id];
       const dx = p.x - s.ox - here.x;
       const dy = p.y - s.oy - here.y;
-      useLoom.getState().moveNodes(Object.fromEntries(Object.entries(s.group).map(([k, q]) => [k, { x: q.x + dx, y: q.y + dy }])));
+      useLoom.getState().dragNodes(s.group.ids, s.group.from, dx, dy);
     }
   };
 
@@ -106,7 +107,10 @@ export function useNodeGestures(id: string) {
       window.clearTimeout(clickTimer.current);
       lastClick.current = 0;
       ui().set({ menu: null, selection: [] }); // opening a node clears the selection
+      // a double click: the node's tab stays (the first click of the two put it in the preview tab)
       useLoom.getState().openInChat(id);
+      const tab = useLoom.getState().tabs.find((t) => t.headId === id);
+      if (tab) useLoom.getState().keepTab(tab.id);
       return;
     }
     lastClick.current = now;
@@ -117,6 +121,8 @@ export function useNodeGestures(id: string) {
       if (e.shiftKey || e.metaKey || e.ctrlKey) ui().set({ selection: sel.includes(id) ? sel.filter((x) => x !== id) : [...sel, id] });
       else ui().set({ selection: sel.includes(id) ? [] : [id] }); // clicking a selected node (without dragging) clears
     } else if (!(e.shiftKey || e.metaKey || e.ctrlKey)) ui().set({ selection: [] });
+    // a plain click also shows the node in the chat, in the one preview tab (a double click keeps it)
+    if (!isRoot && !s.touch && !(e.shiftKey || e.metaKey || e.ctrlKey)) useLoom.getState().previewNode(id);
     // on touch there is no right-click, so a tap also opens the node menu (after the double-tap window)
     if (s.touch) {
       const at = { x: e.clientX, y: e.clientY };
